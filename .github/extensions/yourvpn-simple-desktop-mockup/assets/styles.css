@@ -1,0 +1,336 @@
+:root {
+  color-scheme: dark;
+  font-family: Inter, "Segoe UI", sans-serif;
+  background: #09131f;
+  color: #edf7ff;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  min-height: 100vh;
+  margin: 0;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(circle at 50% 55%, rgba(16, 111, 154, 0.16), transparent 23rem),
+    #09131f;
+}
+
+.window {
+  position: relative;
+  width: min(820px, calc(100vw - 32px));
+  height: min(620px, calc(100vh - 32px));
+  min-height: 420px;
+  overflow: hidden;
+  border: 1px solid #1c5a79;
+  border-radius: 16px;
+  background:
+    linear-gradient(rgba(20, 56, 78, 0.17) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(20, 56, 78, 0.17) 1px, transparent 1px),
+    #0b1a29;
+  background-size: 64px 64px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.48);
+}
+
+.titlebar {
+  height: 58px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px 0 20px;
+  border-bottom: 1px solid rgba(70, 145, 180, 0.12);
+  background: rgba(11, 29, 43, 0.92);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.brand-logo {
+  width: 34px;
+  height: 34px;
+  display: block;
+  object-fit: contain;
+}
+
+.window-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.window-actions button {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #aabaca;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.window-actions button:hover { background: #16384e; }
+
+.content {
+  height: calc(100% - 58px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding-bottom: 58px;
+}
+
+.status {
+  height: 42px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 22px;
+  padding: 0 16px;
+  border: 1px solid #34536a;
+  border-radius: 999px;
+  color: #b3c1cd;
+  background: rgba(7, 20, 31, 0.76);
+  font-size: 14px;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #7892a5;
+  box-shadow: 0 0 12px rgba(120, 146, 165, 0.5);
+}
+
+.location-picker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  min-width: 290px;
+  margin-bottom: 20px;
+}
+
+.location-name {
+  min-width: 190px;
+  color: #e8f4fc;
+  font-size: 20px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.location-arrow {
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border: 1px solid #244c65;
+  border-radius: 12px;
+  background: #10283a;
+  color: #73cfff;
+  cursor: pointer;
+  transition: 160ms ease;
+}
+
+.location-arrow:hover {
+  border-color: #3a9ac3;
+  background: #17364b;
+  transform: translateY(-1px);
+}
+
+.location-arrow:focus-visible {
+  outline: 2px solid #d8f8ef;
+  outline-offset: 3px;
+}
+
+.location-arrow svg {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.connect-button {
+  width: 280px;
+  height: 280px;
+  display: grid;
+  place-items: center;
+  border: 1px solid #2d6681;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle, rgba(23, 92, 119, 0.28) 0 62%, transparent 63%),
+    radial-gradient(circle, #10283a 0 72%, #0d2030 73%);
+  box-shadow:
+    0 0 0 12px rgba(31, 111, 137, 0.08),
+    0 0 55px rgba(30, 169, 175, 0.12);
+  cursor: pointer;
+  transition: 180ms ease;
+}
+
+.connect-button:hover { transform: scale(1.015); }
+
+.quick-actions {
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.quick-action {
+  width: 56px;
+  height: 56px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: 160ms ease;
+}
+
+.quick-action svg {
+  width: 24px;
+  height: 24px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.quick-action:hover {
+  transform: translateY(-2px);
+  filter: brightness(1.12);
+}
+
+.quick-action:focus-visible {
+  outline: 2px solid #d8f8ef;
+  outline-offset: 3px;
+}
+
+.quick-action.refresh {
+  color: #54d6a8;
+  border-color: rgba(84, 214, 168, 0.18);
+  background: #17372d;
+}
+
+.quick-action.ping {
+  color: #66baff;
+  border-color: rgba(102, 186, 255, 0.18);
+  background: #193244;
+}
+
+.quick-action.auto {
+  color: #ffc84d;
+  border-color: rgba(255, 200, 77, 0.18);
+  background: #3b351d;
+}
+
+.power-ring {
+  width: 178px;
+  height: 178px;
+  display: grid;
+  place-items: center;
+  border: 10px solid #1fc1a5;
+  border-radius: 50%;
+  background: linear-gradient(145deg, #e9fbf7, #d4f7ee);
+  box-shadow:
+    inset 0 0 24px rgba(255, 255, 255, 0.7),
+    0 10px 28px rgba(21, 182, 159, 0.24);
+}
+
+.power-icon {
+  position: relative;
+  width: 58px;
+  height: 58px;
+  border: 9px solid #155a73;
+  border-top-color: transparent;
+  border-radius: 50%;
+}
+
+.power-icon::before {
+  content: "";
+  position: absolute;
+  width: 9px;
+  height: 38px;
+  left: 50%;
+  top: -20px;
+  border-radius: 999px;
+  background: #155a73;
+  transform: translateX(-50%);
+}
+
+.subscription {
+  position: absolute;
+  bottom: 18px;
+  margin: 0;
+  color: #aebdca;
+  font-size: 15px;
+}
+
+.state-picker {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  display: flex;
+  gap: 6px;
+  opacity: 0.18;
+  transition: opacity 180ms ease;
+}
+
+.state-picker:hover { opacity: 1; }
+
+.state-picker button {
+  border: 1px solid #31566a;
+  border-radius: 7px;
+  padding: 7px 9px;
+  background: #10283a;
+  color: #bdccd6;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+body.connected .status {
+  border-color: rgba(45, 199, 169, 0.55);
+  color: #79ebce;
+}
+
+body.connected .status-dot {
+  background: #45e6b7;
+  box-shadow: 0 0 14px #45e6b7;
+}
+
+body.connected .connect-button {
+  border-color: #36bea8;
+  box-shadow:
+    0 0 0 12px rgba(40, 196, 169, 0.08),
+    0 0 64px rgba(40, 196, 169, 0.28);
+}
+
+body.connecting .power-ring {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+body.connecting .status-dot {
+  background: #f2c66d;
+  box-shadow: 0 0 14px #f2c66d;
+}
+
+@keyframes pulse {
+  50% { transform: scale(0.94); opacity: 0.72; }
+}
+
+@media (max-width: 600px) {
+  .window { width: calc(100vw - 16px); height: calc(100vh - 16px); }
+  .connect-button { width: 220px; height: 220px; }
+  .power-ring { width: 140px; height: 140px; }
+  .state-picker { display: none; }
+}

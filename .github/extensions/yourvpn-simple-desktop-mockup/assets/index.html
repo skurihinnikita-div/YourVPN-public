@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>your_vpn — простой интерфейс</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="window" aria-label="Макет приложения your_vpn">
+    <header class="titlebar">
+      <div class="brand">
+        <img class="brand-logo" src="/your-vpn-logo.png" alt="">
+        <span>your_vpn</span>
+      </div>
+      <nav class="window-actions" aria-label="Действия окна">
+        <button type="button" title="Настройки" aria-label="Настройки">⚙</button>
+        <button type="button" title="Свернуть" aria-label="Свернуть">—</button>
+        <button type="button" title="Развернуть" aria-label="Развернуть">□</button>
+        <button type="button" title="Закрыть" aria-label="Закрыть">×</button>
+      </nav>
+    </header>
+
+    <section class="content">
+      <div class="status" id="status" role="status">
+        <span class="status-dot"></span>
+        <span id="statusText">Отключено</span>
+      </div>
+
+      <div class="location-picker" aria-label="Выбор локации">
+        <button type="button" class="location-arrow" id="previousLocation" aria-label="Предыдущая локация">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <span class="location-name" id="locationName">Лос-Анджелес</span>
+        <button type="button" class="location-arrow" id="nextLocation" aria-label="Следующая локация">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+
+      <button class="connect-button" id="connectButton" type="button" aria-label="Подключиться">
+        <span class="power-ring">
+          <span class="power-icon" aria-hidden="true"></span>
+        </span>
+      </button>
+
+      <div class="quick-actions" aria-label="Быстрые действия">
+        <button type="button" class="quick-action refresh" title="Обновить подписку" aria-label="Обновить подписку">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 11a8 8 0 1 1-2.34-5.66M20 4v7h-7"/>
+          </svg>
+        </button>
+        <button type="button" class="quick-action ping" title="Проверить пинг" aria-label="Проверить пинг">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 16.5a11 11 0 0 1 16 0M7.5 13a6 6 0 0 1 9 0M11 9.5a1.8 1.8 0 0 1 2 0M12 18h.01"/>
+          </svg>
+        </button>
+        <button type="button" class="quick-action auto" title="Автовыбор сервера" aria-label="Автовыбор сервера">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m13 2-9 12h7l-1 8 9-12h-7l1-8Z"/>
+          </svg>
+        </button>
+      </div>
+
+      <p class="subscription" id="subscription">Подписка активна до 07.10.2027</p>
+    </section>
+
+    <aside class="state-picker" aria-label="Состояние макета">
+      <button type="button" data-state="disconnected">Отключено</button>
+      <button type="button" data-state="connecting">Подключение</button>
+      <button type="button" data-state="connected">Подключено</button>
+    </aside>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

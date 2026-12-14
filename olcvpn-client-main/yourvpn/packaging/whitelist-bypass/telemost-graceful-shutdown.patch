@@ -1,0 +1,43 @@
+﻿diff --git a/relay/pion/android/telemost_headless_joiner.go b/relay/pion/android/telemost_headless_joiner.go
+index c2f795a..0423228 100644
+--- a/relay/pion/android/telemost_headless_joiner.go
++++ b/relay/pion/android/telemost_headless_joiner.go
+@@ -2,7 +2,11 @@ package android
+ 
+ import (
+ 	"log"
++	"os"
++	"os/signal"
+ 	"strings"
++	"syscall"
++	"time"
+ 
+ 	"whitelist-bypass/relay/common"
+ 	"whitelist-bypass/relay/pion"
+@@ -33,10 +37,26 @@ func (j *TelemostHeadlessJoiner) MarkConfigAcked() { j.inner.MarkConfigAcked() }
+ 
+ func (j *TelemostHeadlessJoiner) Run() {
+ 	j.inner.Status.EmitStatus(common.StatusReady)
++	// Leave the Telemost/Yandex room cleanly when the host app stops us (SIGTERM/SIGINT).
++	// Without this the process dies without closing the PeerConnection, so Yandex keeps us as a
++	// "ghost" participant. On a flapping network every restart then adds another ghost; the room
++	// fills up and the creator stops acking the vp8 config ("no ack yet"), which looks like
++	// "connected but no traffic". Closing the PC makes Yandex see a normal participant leave.
++	sigCh := make(chan os.Signal, 1)
++	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
++	go func() {
++		<-sigCh
++		log.Printf("telemost-joiner: stop signal received, leaving room")
++		j.inner.Close()
++		// Give the close frame a moment to reach the SFU before the process exits.
++		time.Sleep(300 * time.Millisecond)
++		os.Exit(0)
++	}()
+ 	for {
+ 		line, err := ReadStdinLine()
+ 		if err != nil {
+ 			log.Printf("telemost-joiner: stdin closed: %v", err)
++			j.inner.Close()
+ 			return
+ 		}
+ 		if strings.HasPrefix(line, "JOIN:") {
