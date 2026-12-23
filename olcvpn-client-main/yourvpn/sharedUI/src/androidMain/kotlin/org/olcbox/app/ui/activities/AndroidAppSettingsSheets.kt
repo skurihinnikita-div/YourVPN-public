@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.toArgb
 import org.olcbox.app.ui.theme.ThemeState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -102,7 +103,11 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Tab
@@ -335,6 +340,8 @@ internal fun AppSettingsSheet(
                 AppSettingsRoute.Traffic -> TrafficSettingsContent(
                     settings = trafficSettings,
                     enabled = enabled,
+                    appBehavior = appBehavior,
+                    onAppBehaviorChanged = onAppBehaviorChanged,
                     onBack = { route = AppSettingsRoute.Hub },
                     onTrafficChanged = onTrafficChanged
                 )
@@ -3438,12 +3445,11 @@ private fun BatteryOptimizationRow() {
 private fun TrafficSettingsContent(
     settings: TrafficSettings,
     enabled: Boolean,
+    appBehavior: AppBehaviorSettings,
+    onAppBehaviorChanged: (AppBehaviorSettings) -> Unit,
     onBack: () -> Unit,
     onTrafficChanged: (TrafficSettings) -> Unit
 ) {
-    var remoteDns by remember(settings) { mutableStateOf(settings.remoteDns) }
-    var remoteDns2 by remember(settings) { mutableStateOf(settings.remoteDns2) }
-    var directDns by remember(settings) { mutableStateOf(settings.directDns) }
     var strategy by remember(settings) { mutableStateOf(settings.domainStrategy) }
     var muxEnabled by remember(settings) { mutableStateOf(settings.muxEnabled) }
     var muxProtocol by remember(settings) { mutableStateOf(settings.muxProtocol) }
@@ -3476,29 +3482,11 @@ private fun TrafficSettingsContent(
         }
 
         SettingsSectionLabel(s.dns)
-        OutlinedTextField(
-            value = remoteDns,
-            onValueChange = { remoteDns = it },
-            label = { Text(s.remoteDnsLabel) },
-            placeholder = { Text("8.8.8.8") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-        OutlinedTextField(
-            value = remoteDns2,
-            onValueChange = { remoteDns2 = it },
-            label = { Text(s.remoteDns2Label) },
-            placeholder = { Text("1.1.1.1") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-        OutlinedTextField(
-            value = directDns,
-            onValueChange = { directDns = it },
-            label = { Text(s.directDnsLabel) },
-            placeholder = { Text("223.5.5.5") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
+        // Единый выбор DNS для всех локаций: список пресетов + свои значения + проверка.
+        DnsSettingsBlock(
+            value = appBehavior.customDns,
+            enabled = enabled,
+            onValueChange = { onAppBehaviorChanged(appBehavior.copy(customDns = it)) }
         )
 
         SettingsSectionLabel(s.domainStrategy)
@@ -3584,9 +3572,6 @@ private fun TrafficSettingsContent(
             onClick = {
                 onTrafficChanged(
                     TrafficSettings(
-                        remoteDns = remoteDns,
-                        remoteDns2 = remoteDns2,
-                        directDns = directDns,
                         domainStrategy = strategy,
                         muxEnabled = muxEnabled,
                         muxProtocol = muxProtocol,
@@ -3656,10 +3641,19 @@ private fun ApplicationBehaviorContent(
         ) { onChanged(settings.copy(showSpeedOnHome = it)) }
 
         RoutingToggleRow(
-            title = s.sendLogsTitle,
-            subtitle = s.sendLogsSubtitle,
-            checked = settings.sendLogs
-        ) { onChanged(settings.copy(sendLogs = it)) }
+                    title = s.sendLogsTitle,
+                    subtitle = s.sendLogsSubtitle,
+                    checked = settings.sendLogs
+                ) { onChanged(settings.copy(sendLogs = it)) }
+                // Подробный журнал ядра доступен только когда включена отправка логов:
+                // без отправки подробные строки просто забивали бы локальный журнал.
+                if (settings.sendLogs) {
+                    RoutingToggleRow(
+                        title = s.verboseLogsTitle,
+                        subtitle = s.verboseLogsSubtitle,
+                        checked = settings.verboseCoreLogs
+                    ) { onChanged(settings.copy(verboseCoreLogs = it)) }
+                }
 
         // Windows-only: автозапуск и авто-подключение (на Android не показываем)
         val isWindows = org.olcbox.app.CurrentAppInfo.isWindows
@@ -4389,3 +4383,142 @@ private val RUSSIAN_BYPASS_PACKAGE_NAMES = setOf(
     "ru.vtb24.mobilebanking.android",
     "ru.tinkoff.mb"
 )
+
+/**
+ * Секция «DNS» в настройках: пресеты (простые DNS и DoH), свои значения и реальная проверка.
+ * Значение хранится в формате ядра qWDTT (`go_dns`) и применяется ко всем WDTT/VK-Turn локациям;
+ * некорректный ввод в настройки не пишется (чтобы не сломать подъём туннеля).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DnsSettingsBlock(
+    value: String,
+    enabled: Boolean,
+    onValueChange: (String) -> Unit
+) {
+    val strings = org.olcbox.app.ui.i18n.LocalStrings.current
+    val presets = org.olcbox.app.data.model.DnsPresets.presets
+    val activePreset = remember(value) { org.olcbox.app.data.model.DnsPresets.presetForArg(value) }
+    val customSelected = activePreset == null
+    var customDoh by remember(value) { mutableStateOf(value.trim().startsWith("doh:", ignoreCase = true)) }
+    var customText by remember(value) {
+        mutableStateOf(if (customSelected) value.trim().removePrefix("custom:").removePrefix("doh:") else "")
+    }
+    var checking by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = strings.dnsTitle,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            var expanded by remember { mutableStateOf(false) }
+            val currentLabel = activePreset?.label
+                ?: if (customDoh) strings.dnsCustomDoh else strings.dnsCustomPlain
+            ExposedDropdownMenuBox(
+                expanded = expanded,
+                onExpandedChange = { if (enabled) expanded = !expanded }
+            ) {
+                OutlinedTextField(
+                    value = currentLabel,
+                    onValueChange = {},
+                    readOnly = true,
+                    singleLine = true,
+                    label = { Text(strings.dnsTitle) },
+                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                    enabled = enabled,
+                    modifier = Modifier
+                        .menuAnchor(androidx.compose.material3.MenuAnchorType.PrimaryNotEditable)
+                        .fillMaxWidth()
+                )
+                ExposedDropdownMenu(
+                    expanded = expanded,
+                    onDismissRequest = { expanded = false }
+                ) {
+                    presets.forEach { preset ->
+                        DropdownMenuItem(
+                            text = { Text(preset.label) },
+                            onClick = {
+                                expanded = false
+                                result = null
+                                onValueChange(preset.arg)
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(if (customDoh) strings.dnsCustomDoh else strings.dnsCustomPlain) },
+                        onClick = {
+                            expanded = false
+                            result = null
+                            customDoh = !customDoh
+                        }
+                    )
+                }
+            }
+        }
+
+        if (customSelected) {
+            OutlinedTextField(
+                value = customText,
+                onValueChange = { input ->
+                    customText = input
+                    // Пишем в настройки только валидное значение: пустое/битое не применяем.
+                    org.olcbox.app.data.model.DnsPresets
+                        .normalizeCustomInput(input, doh = customDoh)
+                        ?.let(onValueChange)
+                },
+                label = { Text(if (customDoh) strings.dnsCustomDoh else strings.dnsCustomPlain) },
+                singleLine = true,
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = {
+                    checking = true
+                    result = null
+                    scope.launch {
+                        val res = org.olcbox.app.vpn.dns.DnsProbe.check(value)
+                        result = if (res.ok) "OK · ${res.detail}" else "— ${res.detail}"
+                        checking = false
+                    }
+                },
+                enabled = enabled && !checking
+            ) {
+                if (checking) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                } else {
+                    Text(strings.dnsCheck)
+                }
+            }
+            result?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+

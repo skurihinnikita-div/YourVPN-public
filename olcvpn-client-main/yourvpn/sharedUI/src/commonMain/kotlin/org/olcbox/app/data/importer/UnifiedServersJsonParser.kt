@@ -414,8 +414,22 @@ object UnifiedServersJsonParser {
 
     private fun parseWdtt(el: JsonObject): LocationConfig? {
         val name = el.str("name")
+        // Panels differ: the unified `full.json` writes `address` + `dtlsPort`, while the light qWDTT
+        // subscription (the panel's `/api/subscription/<token>`, what the qWDTT app's SubscriptionImport
+        // reads) writes ONE `peer` field, "host:dtlsPort". Accept both — without the `peer` branch every
+        // WDTT profile of the light subscription was dropped and the import came back empty.
         var peer = el.str("address").ifBlank { el.str("server") }
         var dtlsPort = el.int("dtlsPort") ?: el.int("dtls_port") ?: 0
+        if (peer.isBlank()) {
+            val rawPeer = el.str("peer").trim()
+            val split = UriCodec.splitHostPort(rawPeer)
+            if (split != null) {
+                peer = split.first
+                if (dtlsPort !in 1..65535) dtlsPort = split.second
+            } else {
+                peer = rawPeer
+            }
+        }
         var password = el.str("password").ifBlank { el.str("pass") }
         var hashes = el.str("hashes")
         var workers = el.int("workersPerHash") ?: el.int("workers_per_hash") ?: el.int("workers") ?: 0

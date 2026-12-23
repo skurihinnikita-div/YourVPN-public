@@ -736,6 +736,20 @@ class AndroidVpnManager(private val context: Context) : VpnManager {
         sendStartVpnIntent()
     }
 
+    /**
+     * Subscription refresh changed the stored active location (server-side password / hash rotation,
+     * peer move): re-apply it to the live tunnel so the running core stops using the stale credentials,
+     * without waiting for the user to reconnect. Soft — the service restarts the transport in place and
+     * keeps the TUN. Called only when the connection-relevant part of the config actually changed.
+     */
+    override fun onActiveLocationConfigChanged() {
+        val current = status.value
+        if (current is VpnStatus.Connected || current is VpnStatus.Reconnecting) {
+            OlcboxVpnState.addLog("Active location changed in subscription — re-applying to the live tunnel")
+            reapplyRunningConfig()
+        }
+    }
+
     private fun sendStartVpnIntent() {
         val intent = Intent().apply {
             setClassName(context.packageName, OlcboxVpnActions.SERVICE_CLASS_NAME)

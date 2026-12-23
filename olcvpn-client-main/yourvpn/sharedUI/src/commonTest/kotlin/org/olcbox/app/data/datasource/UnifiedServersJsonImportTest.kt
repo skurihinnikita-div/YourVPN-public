@@ -355,8 +355,19 @@ class UnifiedServersJsonImportTest {
         assertTrue(repo.importText(url))
         assertEquals("https://telemost.yandex.ru/j/old-room", source.stored!!.locations.single().telemost?.callUrl)
         body = """{"schema":"vpn.servers.full","version":1,"servers":{"vless":[],"awg":[],"wdtt":[],"telemost":[]},"protocolStatus":{"telemost":"available"}}"""
+        // Консервативная чистка (вариант A, e9d1a6c): сервер удаляется только после ДВУХ подряд
+        // полных ответов без него, поэтому один available-пустой ответ — лишь первый «промах».
         assertTrue(repo.importText(url))
-        assertTrue(source.stored!!.locations.none { it.location.engine == EngineType.Telemost })
+        assertTrue(
+            source.stored!!.locations.any { it.location.engine == EngineType.Telemost },
+            "после одного «промаха» Telemost ещё жив"
+        )
+        // Второй подряд «промах» — Telemost удаляется.
+        assertTrue(repo.importText(url))
+        assertTrue(
+            source.stored!!.locations.none { it.location.engine == EngineType.Telemost },
+            "после двух подряд «промахов» Telemost удалён"
+        )
     }
 
     @Test

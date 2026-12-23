@@ -51,7 +51,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.MaterialTheme
@@ -249,6 +252,93 @@ fun HomeScreen(
     val selectedPingMs = (pingsState as? org.olcbox.app.ui.features.locations.PingsState.Success)
         ?.pings?.get(state.selectedLocation?.storageId)
 
+    // Простой режим: идёт ли проверка пинга (спиннер на карточке/в пикере) и карта пингов для списка.
+    val pingsLoading = pingsState is org.olcbox.app.ui.features.locations.PingsState.Loading
+    val pingMapForPicker: Map<String, Int?> = when (val ps = pingsState) {
+        is org.olcbox.app.ui.features.locations.PingsState.Success -> ps.pings
+        is org.olcbox.app.ui.features.locations.PingsState.Loading ->
+            ps.currentPings.ifEmpty { ps.lastPings.orEmpty() }
+        is org.olcbox.app.ui.features.locations.PingsState.Error -> ps.lastPings.orEmpty()
+        else -> emptyMap()
+    }
+
+    // --- Неоновый главный экран (ТЗ): производные значения. Только визуал — данные реальные. ---
+    var neonSheetOpen by remember { mutableStateOf(false) }
+    var subscriptionsRefreshing by remember { mutableStateOf(false) }
+    val neonRawName = state.selectedLocation?.fullName ?: state.configData.displayName()
+    val neonFallbackIcon = state.selectedLocation?.metadata?.subscription?.icon.orEmpty()
+    val (neonEmoji, neonParsedName) = org.olcbox.app.util.parseEmojiAndName(neonRawName, neonFallbackIcon)
+    val neonServerName = neonParsedName.ifBlank { state.configData.displayName() }
+    val neonPingText = selectedPingMs?.let { "$it ms" } ?: "— ms"
+    val neonProtocolPing = "${org.olcbox.app.ui.features.home.neon.neonProtocolLabel(state.configData)} · $neonPingText"
+
+    val neonConnectState = when {
+        state.connectError != null -> org.olcbox.app.ui.features.home.neon.NeonConnectState.Error
+        state.isVpnConnected && state.isVpnLoading -> org.olcbox.app.ui.features.home.neon.NeonConnectState.Connecting
+        state.isVpnConnected -> org.olcbox.app.ui.features.home.neon.NeonConnectState.Connected
+        state.isVpnLoading -> org.olcbox.app.ui.features.home.neon.NeonConnectState.Connecting
+        else -> org.olcbox.app.ui.features.home.neon.NeonConnectState.Idle
+    }
+    val neonStatusTitle: String = when (neonConnectState) {
+        org.olcbox.app.ui.features.home.neon.NeonConnectState.Connected -> s.notifConnected
+        org.olcbox.app.ui.features.home.neon.NeonConnectState.Connecting -> s.notifConnecting
+        org.olcbox.app.ui.features.home.neon.NeonConnectState.Disconnecting -> s.neonDisconnecting
+        org.olcbox.app.ui.features.home.neon.NeonConnectState.Error -> s.notifConnectionFailed
+        org.olcbox.app.ui.features.home.neon.NeonConnectState.Idle -> s.widgetDisconnected
+    }
+    // ТЗ: не показывать пользователю сырые технические исключения — детальная ошибка уходит в snackbar.
+    val neonStatusSubtitle: String? = when (neonConnectState) {
+        org.olcbox.app.ui.features.home.neon.NeonConnectState.Connected -> null
+        org.olcbox.app.ui.features.home.neon.NeonConnectState.Connecting -> s.neonConnectingSubtitle
+        org.olcbox.app.ui.features.home.neon.NeonConnectState.Disconnecting -> s.neonDisconnectingSubtitle
+        org.olcbox.app.ui.features.home.neon.NeonConnectState.Error -> s.notifConnectionFailed
+        org.olcbox.app.ui.features.home.neon.NeonConnectState.Idle -> s.neonTapToConnect
+    }
+
+    val neonSubscriptionState: org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState = when {
+        subLocation == null -> org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.Absent
+        subscription == null -> org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.Loading
+        subExpired -> org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.Expired
+        subExpiresAt != null &&
+            subExpiresAt - kotlin.time.Clock.System.now().toEpochMilliseconds() <= 3L * 24L * 3600L * 1000L ->
+            org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.ExpiringSoon(subExpiry.orEmpty())
+        else -> org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.Active(subExpiry.orEmpty())
+    }
+    val neonSubscriptionTitle: String = when (neonSubscriptionState) {
+        // Подписки нет — карточка приглашает войти в личный кабинет.
+        org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.Absent -> s.neonOpenCabinet
+        org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.Expired -> s.simpleSubscriptionExpired
+        else -> s.simpleSubscriptionActive
+    }
+    val neonSubscriptionSubtitle: String = when (neonSubscriptionState) {
+        org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.Absent -> ""
+        org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.Expired -> s.addSubscription
+        org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.Loading -> "…"
+        is org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.Active ->
+            subExpiry ?: s.subscriptionStatusActive
+        is org.olcbox.app.ui.features.home.neon.NeonSubscriptionUiState.ExpiringSoon ->
+            listOf(subExpiry.orEmpty(), s.subscriptionExpiringSoon).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+    // Стрелка карточки подписки ведёт в личный кабинет (веб-панель).
+    val neonUriHandler = LocalUriHandler.current
+
+    fun neonRefresh() {
+        if (subscriptionsRefreshing) return
+        subscriptionsRefreshing = true
+        viewModel.refreshSubscriptions { updatedCount ->
+            locationViewModel.loadLocations {
+                subscriptionsRefreshing = false
+                viewModel.restartVpnIfRunning()
+                scope.launch {
+                    snackbarHostState.showSnackbar(
+                        if (updatedCount > 0) s.subscriptionsUpdatedCount(updatedCount) else s.subscriptionsUpdateFailed
+                    )
+                }
+            }
+        }
+    }
+
+
     fun refreshSubscriptions() {
         viewModel.refreshSubscriptions { updatedCount ->
             locationViewModel.loadLocations {
@@ -378,11 +468,17 @@ fun HomeScreen(
         if (confirmBeforeDelete) pendingDelete = request else executeDelete(request)
     }
 
+    // Неоновый экран — это УПРОЩЁННЫЙ вид (настройка «Простой режим») на любой ширине окна,
+    // чтобы на Windows/десктопе при растягивании окна не подменялся старым простым оформлением.
+    // Основной (не упрощённый) экран и desktop wide-layout остаются прежними.
+    val neonSimple = simpleMode
+
     Scaffold(
         snackbarHost = {
             SnackbarHost(snackbarHostState)
         },
         topBar = {
+            if (!neonSimple) {
             val homeNotifications = buildList {
                 if (updateAvailable) {
                     add(HomeNotification(id = "update", kind = HomeNotificationKind.Update, title = s.updateAvailable))
@@ -415,12 +511,92 @@ fun HomeScreen(
                     }
                 }
             )
+            }
         },
         // Bottom "Connection / Settings" navigation panel removed: settings stay in the top app bar,
         // and the connect controls live on the main screen itself.
         bottomBar = {}
     ) { innerPadding ->
-        if (simpleMode) {
+        if (neonSimple) {
+            // Неоновый главный экран (ТЗ): фон с дугами, карточка сервера, объёмная кнопка,
+            // статус, два действия и карточка подписки. Список серверов — в шторке (существующий
+            // список локаций), инсеты обрабатывает сам контент (Scaffold topBar в этом режиме пуст).
+            Box(modifier = Modifier.fillMaxSize()) {
+                org.olcbox.app.ui.features.home.neon.NeonHomeContent(
+                    topBar = {
+                        org.olcbox.app.ui.features.home.neon.NeonTopBar(
+                            onHistoryClick = { isLogsSheetOpen = true },
+                            showAppSettingsButton = showAppSettingsButton,
+                            onAppSettingsClick = onAppSettingsClick,
+                            showSplitTunnelingButton = showSplitTunnelingButton,
+                            onSplitTunnelingClick = onSplitTunnelingClick,
+                            onAddClick = { isAddSheetOpen = true },
+                            notifications = buildList {
+                                if (updateAvailable) {
+                                    add(HomeNotification(id = "update", kind = HomeNotificationKind.Update, title = s.updateAvailable))
+                                }
+                                if (batteryOptimizationEnabled) {
+                                    add(
+                                        HomeNotification(
+                                            id = "battery",
+                                            kind = HomeNotificationKind.Battery,
+                                            title = s.batteryNoticeTitle,
+                                            subtitle = s.batteryNoticeText
+                                        )
+                                    )
+                                }
+                                addAll(extraNotifications)
+                            }.distinctBy { it.id },
+                            onNotificationClick = { notification ->
+                                when (notification.kind) {
+                                    HomeNotificationKind.Update -> onUpdateClick()
+                                    HomeNotificationKind.Battery -> onFixBattery()
+                                    else -> onExtraNotificationClick(notification)
+                                }
+                            }
+                        )
+                    },
+                    flagEmoji = neonEmoji,
+                    serverName = neonServerName,
+                    protocolAndPing = neonProtocolPing,
+                    serverCardContentDescription = "$neonServerName, $neonProtocolPing",
+                    onPickServer = { neonSheetOpen = true },
+                    // Быстрый перепинг текущего сервера прямо с карточки (только если сервер выбран).
+                    serverPinging = pingsLoading,
+                    onMeasurePing = state.selectedLocation?.storageId?.let { currentId ->
+                        { refreshHttpPings(listOf(currentId)) }
+                    },
+                    connectState = neonConnectState,
+                    connectEnabled = !requiresSetup,
+                    connectContentDescription = primaryActionLabel,
+                    onToggle = onToggleClick,
+                    statusTitle = neonStatusTitle,
+                    statusSubtitle = neonStatusSubtitle,
+                    connectedSinceEpochMs = state.connectedSinceEpochMs,
+                    refreshLabel = s.refreshSubscriptions,
+                    autoLabel = s.autoSelectServerButton,
+                    onRefresh = { neonRefresh() },
+                    refreshing = subscriptionsRefreshing,
+                    onAuto = { autoConnectFastest() },
+                    autoRunning = autoRunning,
+                    autoEnabled = locations.any { it.config?.isComplete() == true },
+                    subscriptionState = neonSubscriptionState,
+                    subscriptionTitle = neonSubscriptionTitle,
+                    subscriptionSubtitle = neonSubscriptionSubtitle,
+                    // Описание выбранной локации из подписки/панели (если есть).
+                    serverDescription = state.configData.description.takeIf { it.isNotBlank() },
+                    // Возвращаем анимированный фон прежнего упрощённого вида: живёт только при
+                    // активном подключении, в отключённом состоянии — замерший.
+                    background = { ConnectedTechBackground(Modifier.fillMaxSize(), animate = state.isVpnConnected) },
+                    // Стрелка карточки подписки открывает личный кабинет в браузере.
+                    onSubscriptionClick = {
+                        runCatching {
+                            neonUriHandler.openUri(org.olcbox.app.ui.features.home.neon.PROINSTALLS_CABINET_URL)
+                        }
+                    }
+                )
+            }
+        } else if (simpleMode) {
             val selectableLocations = locations.filter { it.config?.isComplete() == true }
             val canAutoConnect = selectableLocations.isNotEmpty()
             val serverName = state.selectedLocation?.fullName?.takeIf { it.isNotBlank() }
@@ -811,7 +987,9 @@ fun HomeScreen(
             }
         }
 
-        if (wideLayout) {
+        // Основной экран (desktop wide или телефон) рисуется ТОЛЬКО когда не активен упрощённый
+        // вид: раньше это были два независимых if, из-за чего простой режим накладывался на основной.
+        if (!neonSimple && !simpleMode && wideLayout) {
             // Desktop: зона подключения закреплена в левой панели, список серверов скроллится справа.
             Row(
                 modifier = Modifier
@@ -843,7 +1021,7 @@ fun HomeScreen(
                     }
                 }
             }
-        } else {
+        } else if (!neonSimple && !simpleMode) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -870,6 +1048,55 @@ fun HomeScreen(
                 ) {
                     locationItems()
                 }
+            }
+        }
+
+        if (neonSimple && neonSheetOpen) {
+            // Компактный пикер серверов: быстрая смена + проверка пинга + добавление подписки.
+            // Тяжёлое управление (папки/удаление/мультивыбор) сюда намеренно не тащим.
+            ModalBottomSheet(
+                onDismissRequest = { neonSheetOpen = false },
+                containerColor = org.olcbox.app.ui.features.home.neon.NeonPalette.Surface
+            ) {
+                val neonRows = locations
+                    .filter { it.config?.isComplete() == true }
+                    .map { item ->
+                        val (rowFlag, rowName) = org.olcbox.app.util.parseEmojiAndName(
+                            item.fullName,
+                            item.metadata?.subscription?.icon.orEmpty()
+                        )
+                        org.olcbox.app.ui.features.home.neon.NeonServerRow(
+                            id = item.storageId,
+                            flag = rowFlag,
+                            name = rowName.ifBlank { item.fullName },
+                            protocol = item.config
+                                ?.let { org.olcbox.app.ui.features.home.neon.neonProtocolLabel(it) }
+                                .orEmpty(),
+                            pingMs = pingMapForPicker[item.storageId],
+                            isCurrent = item.storageId == locationViewModel.selectedLocationId
+                        )
+                    }
+                org.olcbox.app.ui.features.home.neon.NeonServerPicker(
+                    rows = neonRows,
+                    pingRunning = pingsLoading,
+                    pingLabel = s.pingCheck,
+                    pingingLabel = s.pinging,
+                    addSubscriptionLabel = s.addSubscription,
+                    onSelect = { id ->
+                        neonSheetOpen = false
+                        // Смена сервера: при активном туннеле этот же путь сам переподнимет соединение.
+                        locationViewModel.selectLocation(id) {
+                            viewModel.loadCurrentConfig()
+                            viewModel.restartVpnIfRunning()
+                        }
+                    },
+                    onPingAll = { refreshHttpPings() },
+                    onAddSubscription = {
+                        neonSheetOpen = false
+                        isAddSheetOpen = true
+                    },
+                    onClose = { neonSheetOpen = false }
+                )
             }
         }
 
@@ -1152,10 +1379,13 @@ private fun ConnectionTimer(
 
 private fun Long.pad(): String = this.toString().padStart(2, '0')
 
+/** Фаза «замершего» фонового рисунка: используется, когда VPN не подключён. */
+private const val FROZEN_PHASE = 0.35f
+
 @Composable
-private fun ConnectedTechBackground(modifier: Modifier = Modifier) {
+private fun ConnectedTechBackground(modifier: Modifier = Modifier, animate: Boolean = true) {
     val transition = rememberInfiniteTransition(label = "connectedTechBackground")
-    val phase by transition.animateFloat(
+    val animatedPhase by transition.animateFloat(
         initialValue = 0f,
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
@@ -1164,6 +1394,8 @@ private fun ConnectedTechBackground(modifier: Modifier = Modifier) {
         ),
         label = "connectedTechBackgroundPhase"
     )
+    // Пока VPN не подключён, фон «замерший»: анимированную фазу не читаем.
+    val phase = if (animate) animatedPhase else FROZEN_PHASE
 
     Canvas(modifier = modifier) {
         val centerX = size.width * 0.5f

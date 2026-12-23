@@ -40,7 +40,13 @@ object SubscriptionUserAgentHolder {
 @Serializable
 data class AppBehaviorSettings(
     /** Упрощённый главный экран: крупная кнопка подключения и быстрые действия. */
-    val simpleMode: Boolean = false,
+    val simpleMode: Boolean = true,
+    /**
+     * Глобальный DNS для VK/WDTT-локаций (формат ядра qWDTT): пусто = «по умолчанию» (Яндекс),
+     * либо `yandex|cloudflare|google|doh-*`, либо `custom:<IP>[,<IP>]`, либо `doh:<URL>[,<URL>]`.
+     * Применяется ко всем WDTT-локациям вместо их собственного `goDns`; на sing-box/Xray не влияет.
+     */
+    val customDns: String = "",
     /** Auto-connect the selected configuration when the app is launched. */
     val autoConnectOnLaunch: Boolean = false,
     /** Show the round "Авто = fastest server" satellite button next to the connect button on Home. */
@@ -214,6 +220,13 @@ data class AppBehaviorSettings(
      * отправляются. Работает на Android (модуль ntfy-logger); на других платформах пока не используется.
      */
     val sendLogs: Boolean = true,
+    /**
+     * Подробный журнал ядра (WDTT/VK-TURN): когда включён — в журнал/ntfy попадает КАЖДАЯ строка
+     * ядра. По умолчанию выключен: пишутся только сигнальные строки (ошибки, GETCONF, relay up,
+     * конфиг, завершение воркеров), а остальное считается и показывается одной строкой при остановке.
+     * Тумблер показывается в настройках только при включённой «Отправлять логи».
+     */
+    val verboseCoreLogs: Boolean = false,
     /**
      * Telegram-over-WARP background proxy: when on, a lightweight foreground service raises an
      * AmneziaWG (Cloudflare WARP) tunnel and exposes a local SOCKS5 the user points Telegram at. Runs

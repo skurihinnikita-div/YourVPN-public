@@ -85,7 +85,12 @@ class NtfyLogger private constructor(
             "error", "exception", "crash", "fatal", "uncaught", "not responding"
         )
         private val APP_WARN_MARKERS = listOf(
-            "warn", "fail", "timeout", "timed out", "unreachable", "refused", "abort", "stalled", "denied"
+            "warn", "fail", "timeout", "timed out", "unreachable", "refused", "abort", "stalled", "denied",
+            // Сокращённые токены журнала (см. ЛОГИ_ФОРМАТ.md). Без них эти строки классифицировались как
+            // INFO и отсекались дефолтным порогом minPriority = 4 (WARN) в релизных/CI-сборках, то есть
+            // сигналы залипания (первая неудачная проба, столл, заморозка, срабатывание watchdog) не
+            // доходили до ntfy. Проверяй этот список при добавлении новых коротких токенов.
+            "stall", "pf", "frz", "wd "
         )
 
         @Volatile

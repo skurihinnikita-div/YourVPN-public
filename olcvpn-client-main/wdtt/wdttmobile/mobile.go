@@ -7,6 +7,8 @@ package wdttmobile
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log"
 	"strings"
 	"sync"
 
@@ -80,6 +82,54 @@ var (
 	cancel  context.CancelFunc
 	lastErr string
 )
+
+// LogSink receives the core's log lines so the host can mirror them into its own journal. The core
+// logs exclusively through the standard logger; without this hook its diagnostics (VK credential
+// errors, TURN allocation failures, quota 486, GETCONF results) stay in logcat and are invisible in
+// the app's exported "Логи" — which is exactly the information needed to diagnose a failed connect.
+type LogSink interface {
+	OnLog(line string)
+}
+
+// logSinkWriter splits each Write into lines and forwards them to the sink.
+type logSinkWriter struct{ sink LogSink }
+
+func (w logSinkWriter) Write(p []byte) (int, error) {
+	for _, line := range strings.Split(strings.TrimRight(string(p), "\r\n"), "\n") {
+		if line != "" {
+			w.sink.OnLog(strings.TrimRight(line, "\r"))
+		}
+	}
+	return len(p), nil
+}
+
+var (
+	logMu      sync.Mutex
+	prevWriter io.Writer
+	prevFlags  int
+)
+
+// SetLogSink redirects the core's standard logger into sink (nil restores the previous writer and
+// flags). Call it BEFORE Start so the very first connect attempt is captured.
+func SetLogSink(sink LogSink) {
+	logMu.Lock()
+	defer logMu.Unlock()
+	if sink == nil {
+		if prevWriter != nil {
+			log.SetOutput(prevWriter)
+			log.SetFlags(prevFlags)
+			prevWriter = nil
+		}
+		return
+	}
+	if prevWriter == nil {
+		prevWriter = log.Writer()
+		prevFlags = log.Flags()
+	}
+	// The host stamps every journal line itself, so drop the default date/time prefix here.
+	log.SetFlags(0)
+	log.SetOutput(logSinkWriter{sink: sink})
+}
 
 // wdttVersion identifies the vendored core: qWDTT release + upstream commit.
 const wdttVersion = "qWDTT 1.4.4 (a296c57)"

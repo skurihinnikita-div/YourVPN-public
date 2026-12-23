@@ -543,7 +543,9 @@ class HomeScreenViewModel(
             val updatedCount = locationsRepository.refreshSubscriptions(
                 subscriptionProxy = vpnManager.subscriptionFetchProxy()
             )
+            val configBeforeRefresh = _state.value.configData
             loadCurrentConfigNow()
+            reconcileActiveLocationAfterRefresh(configBeforeRefresh)
             // Обновляем данные колокольчика сразу, не дожидаясь часового тика.
             notifyExpiringSubscriptions()
             notifyPanelAnnouncements()
@@ -562,7 +564,9 @@ class HomeScreenViewModel(
                 subscriptionUrl = subscriptionUrl,
                 subscriptionProxy = vpnManager.subscriptionFetchProxy()
             )
+            val configBeforeRefresh = _state.value.configData
             loadCurrentConfigNow()
+            reconcileActiveLocationAfterRefresh(configBeforeRefresh)
             // Обновляем данные колокольчика сразу, не дожидаясь часового тика.
             notifyExpiringSubscriptions()
             notifyPanelAnnouncements()
@@ -665,7 +669,9 @@ class HomeScreenViewModel(
             }.getOrDefault(0)
         }
         if (updatedCount > 0) {
+            val configBeforeRefresh = _state.value.configData
             loadCurrentConfigNow()
+            reconcileActiveLocationAfterRefresh(configBeforeRefresh)
         }
     }
 
@@ -677,8 +683,25 @@ class HomeScreenViewModel(
             )
         }
         if (updatedCount > 0) {
+            val configBeforeRefresh = _state.value.configData
             loadCurrentConfigNow()
+            reconcileActiveLocationAfterRefresh(configBeforeRefresh)
         }
+    }
+
+    /**
+     * A subscription refresh may have replaced the stored active location — the panel can rotate the
+     * password / VK hashes or move the peer, and the LIVE core would keep the stale values until the
+     * user reconnects. When the connection-relevant part of the config ([LocationConfig.connectionFingerprint])
+     * actually changed, ask the platform to re-apply it to the running tunnel (soft: transport only,
+     * the TUN is kept). Display-only changes and refreshes that re-deliver identical data are ignored,
+     * so no periodic reconnect churn.
+     */
+    private fun reconcileActiveLocationAfterRefresh(previous: LocationConfig) {
+        val next = _state.value.configData
+        if (!previous.isComplete() || !next.isComplete()) return
+        if (previous.connectionFingerprint() == next.connectionFingerprint()) return
+        vpnManager.onActiveLocationConfigChanged()
     }
 
     private fun buildLogsExport(logs: List<String>): String {

@@ -186,7 +186,13 @@ data class VkTurnConfig(
      * Android gomobile binding and the desktop/iOS core. [listen] is the local UDP address WireGuard dials
      * — or, in Raw mode, the local SOCKS5 (TCP) the core serves the tunnel on.
      */
-    fun wdttCoreOptionsJson(listen: String, deviceId: String, teamsCachePath: String = ""): String {
+    fun wdttCoreOptionsJson(
+        listen: String,
+        deviceId: String,
+        teamsCachePath: String = "",
+        /** Глобальный DNS из настроек приложения: если задан — имеет приоритет над DNS локации. */
+        dnsOverride: String = ""
+    ): String {
         val p = wdttPlus
         return buildJsonObject {
             put("peer", wdttDialAddr())
@@ -201,7 +207,8 @@ data class VkTurnConfig(
             put("turn_port", p.turnPort.trim())
             put("turn_tcp", p.rtNetworkMode)
             put("obfs", p.obfsMode())
-            put("go_dns", p.goDns.trim())
+            // Глобальный DNS из настроек приложения побеждает DNS локации (если задан и валиден).
+            put("go_dns", dnsOverride.trim().ifBlank { p.goDns.trim() })
             put("vk_anon_path", if (p.vkAnonLegacy) "legacy" else "vkcalls")
             put("vk_auth", p.vkAuthMode())
             put("teams_cache", teamsCachePath.trim())
@@ -846,6 +853,24 @@ data class LocationConfig(
     }
 
     /**
+     * Stable fingerprint of everything that affects the LIVE tunnel: the engine, both proxies, the
+     * VK-TURN block, the alternative engines and the verbatim outbounds. Display-only fields (name,
+     * description) and the app-side caches that change on their own ([VkTurnConfig.wdttWgConfig] — the
+     * server-issued WireGuard config persisted after a successful connect) are excluded, so a
+     * subscription refresh that only renames a server (or just re-delivers the same data) does NOT
+     * look like a change.
+     *
+     * Used to decide whether a running tunnel must be re-applied after a subscription refresh: the
+     * panel can rotate a password / hashes / move the peer, and the live core keeps the stale values
+     * until the user reconnects — this lets the app notice and soft-reconnect on its own.
+     */
+    fun connectionFingerprint(): String = copy(
+        name = "",
+        description = "",
+        vkturn = vkturn?.copy(wdttWgConfig = "")
+    ).toString()
+
+    /**
      * True when this config has enough to persist in the location list. Matches
      * [isComplete] for every engine except VK-TURN, where the per-client VK call
      * link is filled in after import, so the location is kept (and shown) without it.
@@ -1234,7 +1259,14 @@ data class SubscriptionMetadata(
      * same behaviour as Happ. Null when the panel doesn't set it.
      */
     @SerialName("provider_id")
-    val providerId: String? = null
+    val providerId: String? = null,
+    /**
+     * Счётчики «сервер отсутствует в успешном полном ответе» по ключу `protocol:panelId`.
+     * Консервативная чистка: сервер удаляется только после ДВУХ подряд таких ответов; первый
+     * пропуск лишь помечается. Сбрасывается, как только сервер снова появился в ответе.
+     */
+    @SerialName("missed_refreshes")
+    val missedRefreshes: Map<String, Int> = emptyMap()
 ) {
     fun normalized(): SubscriptionMetadata {
         return copy(

@@ -62,6 +62,17 @@ interface VpnManager {
      * without local notifications.
      */
     fun notifyPanelAnnouncements(announcements: List<PanelAnnouncementInfo>) {}
+
+    /**
+     * The STORED active location changed after a subscription refresh (server-side password / hash
+     * rotation, peer move, transport switch) while the app may be connected. Implementations should
+     * re-apply the freshly stored config to the LIVE tunnel — soft: restart only the transport and keep
+     * the TUN — so the running core stops using stale credentials without a full user-initiated
+     * reconnect. Called only when the connection-relevant part of the config actually changed
+     * ([org.olcbox.app.data.model.LocationConfig.connectionFingerprint]) and the config is complete;
+     * default no-op for platforms without a live tunnel.
+     */
+    fun onActiveLocationConfigChanged() {}
 }
 
 /** A subscription's display name + its expiry (wall-clock epoch-ms), for expiry notifications. */

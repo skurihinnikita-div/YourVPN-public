@@ -695,7 +695,8 @@ class LocationsRepositoryImplTest {
             }
             respond(
                 content = "olcrtc://wbstream?vp8channel@room#${"c".repeat(64)}${'$'}Sub",
-                headers = headersOf("profile-update-interval", "6")
+                // profile-update-interval is in SECONDS (Happ/Remnawave): 21600 s = 6 h.
+                headers = headersOf("profile-update-interval", "21600")
             )
         }
         val source = FakeLocationsDataSource()
@@ -729,7 +730,8 @@ class LocationsRepositoryImplTest {
             } else {
                 respond(
                     content = "\uFEFFolcrtc://wbstream?vp8channel@room#${"d".repeat(64)}${'$'}Fallback",
-                    headers = headersOf("profile-update-interval", "12")
+                    // profile-update-interval is in SECONDS: 43200 s = 12 h.
+                    headers = headersOf("profile-update-interval", "43200")
                 )
             }
         }

@@ -252,6 +252,19 @@ func Run(parent context.Context, cfg Config) error {
 	defer cancel()
 	dropStaleTunFD()
 
+	// Track whether the server ever handed us a config: if every worker group exits without it (VK
+	// credentials rejected, TURN allocation failing, quota 486…) Run used to return nil, so the host
+	// only saw an empty LastError and a bare "no config" timeout. Wrapping OnConfig turns that silent
+	// death into a real error the host can surface.
+	var configDelivered int32
+	origOnConfig := cfg.OnConfig
+	cfg.OnConfig = func(conf string) {
+		atomic.StoreInt32(&configDelivered, 1)
+		if origOnConfig != nil {
+			origOnConfig(conf)
+		}
+	}
+
 	goDNS := strings.TrimSpace(cfg.GoDNS)
 	if goDNS == "" {
 		goDNS = "yandex"
@@ -508,5 +521,8 @@ func Run(parent context.Context, cfg Config) error {
 	close(configCh)
 	<-configDone
 	log.Println("[КЛИЕНТ] Все воркеры завершены")
+	if ctx.Err() == nil && !cfg.RawMode && atomic.LoadInt32(&configDelivered) == 0 {
+		return fmt.Errorf("wdtt: все воркеры завершились до получения WG-конфига (GETCONF); причина в логе ядра выше")
+	}
 	return nil
 }

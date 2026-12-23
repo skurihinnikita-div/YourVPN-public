@@ -119,13 +119,23 @@ jobs:
           GOFLAGS: "-p=2"
           GOMAXPROCS: "2"
           CGO_LDFLAGS_ALLOW: ".*"
+          # ntfy-логи: без этих значений BuildConfig пустой, и приложение молча дропает
+          # диагностику ("[ntfy] dropped … (config error)"), из-за чего серверные логи пусты.
+          NTFY_BASE_URL: ${{ secrets.NTFY_BASE_URL }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_BEARER_TOKEN: ${{ secrets.NTFY_BEARER_TOKEN }}
         run: |
           chmod +x ./gradlew
           export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
           export ANDROID_NDK_ROOT="${ANDROID_NDK_HOME}"
+          NTFY_ARGS=()
+          if [ -n "$NTFY_BASE_URL" ]; then NTFY_ARGS+=("-PNTFY_BASE_URL=$NTFY_BASE_URL"); fi
+          if [ -n "$NTFY_TOPIC" ]; then NTFY_ARGS+=("-PNTFY_TOPIC=$NTFY_TOPIC"); fi
+          if [ -n "$NTFY_BEARER_TOKEN" ]; then NTFY_ARGS+=("-PNTFY_BEARER_TOKEN=$NTFY_BEARER_TOKEN"); fi
           ./gradlew --no-daemon --max-workers=2 \
             :androidApp:assembleDebug \
             :androidApp:assembleRelease \
+            "${NTFY_ARGS[@]}" \
             --stacktrace
 
       - name: Upload APKs

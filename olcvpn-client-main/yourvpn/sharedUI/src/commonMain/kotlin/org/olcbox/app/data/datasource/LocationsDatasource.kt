@@ -355,7 +355,7 @@ class LocationsRepositoryImpl(
                 val previous = current.locations.filter { it.subscriptionUrl?.trim() == subUrl }
                 val intervalHours = importedInterval ?: current.subscriptionMetadata[subUrl]?.updateIntervalHours
                     ?: SubscriptionMetadata.DEFAULT_UPDATE_INTERVAL_HOURS
-                val synced = syncUnifiedSubscription(
+                val (synced, syncedMissed) = syncUnifiedSubscription(
                     url = subUrl,
                     previous = previous,
                     catalog = catalog,
@@ -364,7 +364,8 @@ class LocationsRepositoryImpl(
                         ?: current.subscriptionMetadata[subUrl]?.updateIntervalSeconds,
                     attemptedAt = now,
                     autoUpdateEnabled = current.subscriptionMetadata[subUrl]?.autoUpdateEnabled
-                        ?: previous.subscriptionAutoUpdateEnabled()
+                        ?: previous.subscriptionAutoUpdateEnabled(),
+                    missed = current.subscriptionMetadata[subUrl]?.missedRefreshes.orEmpty()
                 )
                 val previousIds = previous.mapTo(mutableSetOf()) { it.storageId }
                 val activeWasRemoved = current.activeLocationId in previousIds && synced.none { it.storageId == current.activeLocationId }
@@ -383,6 +384,7 @@ class LocationsRepositoryImpl(
                         lastRefreshAtEpochMs = now,
                         lastAttemptAtEpochMs = now,
                         protocolFailures = failures,
+                        missedRefreshes = syncedMissed,
                         lastError = failures.takeIf { it.isNotEmpty() }?.joinToString(prefix = "Не удалось обновить: ")
                     ).normalized())
                 )
@@ -546,8 +548,32 @@ class LocationsRepositoryImpl(
                 return@forEach
             }
 
+            // Частичный ответ: полного каталога нет, но раньше эта подписка обновлялась ЧЕРЕЗ КАТАЛОГ
+            // (у записей есть явные маркеры unified — subscriptionProtocol/subscriptionServerId).
+            // Только такой случай считаем «частичным»; у ссылочных подписок каталога нет всегда, и они
+            // должны обновляться обычной заменой по URL.
+            val hadUnifiedEntries = previousEntries.any {
+                it.subscriptionProtocol != null || it.subscriptionServerId != null
+            }
+            if (catalog == null && hadUnifiedEntries) {
+                preservePreviousEntries(previousEntries, attemptTimestamp)
+                val failure = "Не удалось загрузить полный каталог подписки — оставлены прежние серверы"
+                val old = refreshedSubscriptionMetadata[url] ?: SubscriptionMetadata()
+                refreshedSubscriptionMetadata[url] = old.copy(
+                    lastAttemptAtEpochMs = attemptTimestamp,
+                    lastError = failure
+                ).normalized()
+                refreshedLocations.replaceAll { entry ->
+                    if (entry.subscriptionUrl?.trim() != url) entry
+                    else entry.copy(metadata = entry.metadata.withSubscriptionError(failure, attemptTimestamp)).normalized()
+                }
+                attemptStateChanged = true
+                return@forEach
+            }
+
             if (catalog != null) {
-                val protocolEntries = syncUnifiedSubscription(
+                val prevMissed = refreshedSubscriptionMetadata[url]?.missedRefreshes.orEmpty()
+                val (protocolEntries, newMissed) = syncUnifiedSubscription(
                     url = url,
                     previous = previousEntries,
                     catalog = catalog,
@@ -555,8 +581,26 @@ class LocationsRepositoryImpl(
                     intervalSeconds = source.updateIntervalSeconds,
                     attemptedAt = attemptTimestamp,
                     autoUpdateEnabled = previousAutoUpdate,
-                    subscriptionMetadata = resolved.parsed.bundle.locations.firstOrNull()?.metadata?.subscription
+                    subscriptionMetadata = resolved.parsed.bundle.locations.firstOrNull()?.metadata?.subscription,
+                    missed = prevMissed
                 )
+                // Никогда не оставляем подписку пустой после «успешного» ответа: если раньше серверы
+                // были, а теперь пусто — сохраняем прежние и помечаем ошибку на один цикл.
+                if (protocolEntries.isEmpty() && previousEntries.isNotEmpty()) {
+                    preservePreviousEntries(previousEntries, attemptTimestamp)
+                    val failure = "Пустой ответ подписки — оставлены прежние серверы"
+                    val old = refreshedSubscriptionMetadata[url] ?: SubscriptionMetadata()
+                    refreshedSubscriptionMetadata[url] = old.copy(
+                        lastAttemptAtEpochMs = attemptTimestamp,
+                        lastError = failure
+                    ).normalized()
+                    refreshedLocations.replaceAll { entry ->
+                        if (entry.subscriptionUrl?.trim() != url) entry
+                        else entry.copy(metadata = entry.metadata.withSubscriptionError(failure, attemptTimestamp)).normalized()
+                    }
+                    attemptStateChanged = true
+                    return@forEach
+                }
                 val activeRemoved = activeBefore != null && previousEntries.any { it.storageId == activeBefore } &&
                     protocolEntries.none { it.storageId == activeBefore }
                 if (activeRemoved) activeAfter = protocolEntries.firstOrNull()?.storageId
@@ -572,6 +616,7 @@ class LocationsRepositoryImpl(
                     lastRefreshAtEpochMs = attemptTimestamp,
                     lastAttemptAtEpochMs = attemptTimestamp,
                     protocolFailures = failedProtocols,
+                    missedRefreshes = newMissed,
                     lastError = failedProtocols.takeIf { it.isNotEmpty() }
                         ?.joinToString(prefix = "Не удалось обновить: ")
                 ).normalized()
@@ -2187,8 +2232,10 @@ class LocationsRepositoryImpl(
         intervalSeconds: Long?,
         attemptedAt: Long,
         autoUpdateEnabled: Boolean,
-        subscriptionMetadata: SubscriptionMetadata? = null
-    ): List<LocationEntry> {
+        subscriptionMetadata: SubscriptionMetadata? = null,
+        missed: Map<String, Int> = emptyMap()
+    ): Pair<List<LocationEntry>, Map<String, Int>> {
+        val newMissed = mutableMapOf<String, Int>()
         val oldByKey = previous.mapNotNull { entry ->
             val protocol = entry.subscriptionProtocol ?: inferUnifiedProtocol(entry) ?: return@mapNotNull null
             val id = entry.subscriptionServerId ?: entry.telemost?.panelId ?: return@mapNotNull null
@@ -2302,9 +2349,30 @@ class LocationsRepositoryImpl(
                     "telemost" -> telemostNameKey(entry) !in currentTelemostNames
                     else -> (entry.subscriptionServerId ?: entry.telemost?.panelId) !in valid
                 }
-            }.forEach { result += it }
+            }.forEach { entry ->
+                // Консервативная чистка (вариант A): сервер, отсутствующий в успешном ПОЛНОМ ответе,
+                // удаляем только после двух подряд таких ответов; первый пропуск — оставляем и считаем.
+                val key = missedKey(entry, protocol)
+                val misses = (missed[key] ?: 0) + 1
+                if (misses >= 2) return@forEach
+                newMissed[key] = misses
+                result += entry.copy(
+                    metadata = entry.metadata.withSubscriptionProtocolState(
+                        attemptedAt = attemptedAt,
+                        failures = protocolFailures
+                    )
+                ).normalized()
+            }
         }
-        return result.distinctBy { it.storageId }
+        return result.distinctBy { it.storageId } to newMissed
+    }
+
+    /** Стабильный ключ счётчика «пропусков» сервера: протокол + id на панели/endpoint. */
+    private fun missedKey(entry: LocationEntry, protocol: String): String {
+        val id = entry.subscriptionServerId
+            ?: entry.telemost?.panelId
+            ?: (entry.location.proxy?.let { "${it.server.lowercase()}:${it.serverPort}" } ?: entry.storageId)
+        return "$protocol:$id"
     }
 
     private fun inferUnifiedProtocol(entry: LocationEntry): String? = when {

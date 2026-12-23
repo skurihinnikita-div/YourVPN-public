@@ -93,6 +93,10 @@ import org.olcbox.app.vpn.AndroidVpnManager
 import org.olcbox.app.vpn.proxy.HttpProxyBridge
 import org.olcbox.app.vpn.telegram.VpnSocketProtectBridge
 import org.olcbox.app.vpn.AndroidSplitTunnelMode
+import org.olcbox.app.vpn.NetworkChangeKind
+import org.olcbox.app.vpn.NetworkFingerprint
+import org.olcbox.app.vpn.NetworkRecoveryPolicy
+import org.olcbox.app.vpn.RecoveryPolicyConfig
 import org.olcbox.app.vpn.UpstreamCandidate
 import org.olcbox.app.vpn.UpstreamNetworkSelector
 import org.olcbox.app.vpn.UpstreamTransport
@@ -191,7 +195,17 @@ class OlcboxVpnService : VpnService() {
     private var cleanupJob: Job? = null
     private var networkLossJob: Job? = null
     private var recoveryJob: Job? = null
-    private var reconnectAttempt = 0
+    /**
+     * Единая политика переподключения (см. [NetworkRecoveryPolicy]): бэкофф/min-interval, кулдаун
+     * полного рестарта, классификация смены сети по отпечатку. Сервис только вызывает её и логирует.
+     * Энергосберегающий интервал watchdog берём из [AppBehaviorSettings], чтобы единственный источник
+     * значения остался там; остальные пороги — дефолты политики.
+     */
+    private val recoveryPolicy = NetworkRecoveryPolicy(
+        RecoveryPolicyConfig(
+            energySaverWatchdogIntervalMs = AppBehaviorSettings.ENERGY_SAVER_WATCHDOG_INTERVAL_MS
+        )
+    )
     private var generation = 0L
     private var recoveryRequestedForGeneration = 0L
     private var watchdogTunStats: Tun2SocksStats? = null
@@ -204,6 +218,17 @@ class OlcboxVpnService : VpnService() {
     // печатал одну и ту же строку десятки раз до валидации апстрима (см. handleNetworkChange).
     private var lastValidationWaitReason: String? = null
     @Volatile private var lastAwgRecreateAtMs = 0L
+    /** Throttles the AWG "transfer: …" journal line (see [shouldLogAwgLine]). */
+    @Volatile private var lastAwgTransferLogAtMs = 0L
+    /** «Подробные логи» для ядра WDTT: снимок настройки на момент старта туннеля. */
+    @Volatile private var wdttVerboseLogs = false
+    /** Сколько строк ядра скрыто фильтром за текущую сессию (сводится в одну строку при остановке). */
+    @Volatile private var wdttHiddenLogLines = 0
+    /** Коалесинг повторов строк ядра: ключ последней строки (цифры заменены), текст и счётчик. */
+    private var wdttLastLineKey: String? = null
+    private var wdttLastLineText: String? = null
+    private var wdttRepeatCount = 0
+    private var wdttLastLineAtMs = 0L
     private var lastWakeLockRefreshAtMs = 0L
     @Volatile
     private var lastRtcConnectedAtMs = 0L
@@ -250,7 +275,6 @@ class OlcboxVpnService : VpnService() {
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var connectivityManager: ConnectivityManager
     private var currentNetwork: Network? = null
-    private var currentNetworkTransport: UpstreamTransport? = null
     private var isCallbackRegistered = false
     private var connectionMode = AndroidConnectionMode.Tun
     private var socksListenHost = AndroidSocksProxySettings.DEFAULT_HOST
@@ -328,7 +352,7 @@ class OlcboxVpnService : VpnService() {
                 delay(NETWORK_LOSS_GRACE_MS)
                 if (network != currentNetwork) return@launch
 
-                val upstream = findActiveUpstreamNetwork()
+                val upstream = findActiveUpstreamNetwork(exclude = network)
                 if (upstream != null) {
                     handleNetworkChange(upstream, "Fallback")
                     return@launch
@@ -361,6 +385,11 @@ class OlcboxVpnService : VpnService() {
             val upstreamValidated = connectivityManager.getNetworkCapabilities(upstream)
                 ?.isValidatedUpstream() == true
             val recoveryDelay = if (upstreamValidated) NETWORK_STABILITY_GRACE_MS else NETWORK_VALIDATION_GRACE_MS
+            if (upstreamValidated) {
+                // Новая проверенная сеть: сбрасываем накопленный бэкофф, чтобы не ждать 30 с
+                // после переключения Wi-Fi ↔ LTE (идея WhiteVPN: сброс кэша неудач).
+                recoveryPolicy.resetFailures()
+            }
             if (!upstreamValidated) {
                 // onCapabilitiesChanged срабатывает часто; пишем строку один раз на причину, а не
                 // десятки раз, пока сеть не станет validated.
@@ -371,6 +400,20 @@ class OlcboxVpnService : VpnService() {
             } else {
                 lastValidationWaitReason = null
             }
+            // Классифицируем смену аплинка по отпечатку (а не по идентичности объекта Network):
+            // Wi-Fi→Wi-Fi смена handle — «та же» сеть (benign), смена транспорта — Changed.
+            val transition = recoveryPolicy.observeNetwork(fingerprintOf(upstream))
+            if (transition.kind != NetworkChangeKind.Same) {
+                addLog("${transition.token} ($reason)")
+            }
+            if (transition.resetFailures) {
+                // Новая сеть: обнуляем счётчики эскалации, иначе смена сети сама по себе могла бы
+                // довести до порога «2 промаха/2 сэмпла» и вызвать лишний рестарт сразу после неё.
+                healthProbeFails = 0
+                watchdogStalledSamples = 0
+                watchdogTunStats = null
+            }
+
             if (currentNetwork == upstream) {
                 if (OlcboxVpnState.status.value is VpnStatus.Reconnecting &&
                     startupJob?.isActive != true
@@ -385,27 +428,31 @@ class OlcboxVpnService : VpnService() {
                 return
             }
 
-            val previousTransport = currentNetworkTransport
-            val nextTransport = upstream.transportOrNull()
             updateUnderlyingNetwork(upstream)
             addLog("Network $reason: ${getNetName(upstream)}")
+            val benign = transition.kind == NetworkChangeKind.Same
 
             when (OlcboxVpnState.status.value) {
                 is VpnStatus.Connected -> {
-                    if (isBenignWifiRefresh(previousTransport, nextTransport)) {
+                    if (benign) {
                         addLog("Keeping transport on refreshed Wi-Fi network")
                     } else {
+                        // Фаза 4b: при раздельном туннелировании soft-reconnect СОХРАНЯЕТ прежний TUN, и
+                        // захваченные приложения остаются на TUN, собранном под старую сеть. Пересобираем
+                        // TUN полным рестартом; для split он обходит кулдаун, иначе понижение до
+                        // transport-only оставило бы старый TUN.
                         requestTransportRecovery(
                             reason = "Upstream network changed",
-                            fullRestart = false,
+                            fullRestart = splitTunnelMode != AndroidSplitTunnelMode.AllApps,
                             delayMs = recoveryDelay,
-                            setReconnectingImmediately = false
+                            setReconnectingImmediately = false,
+                            bypassCooldown = splitTunnelMode != AndroidSplitTunnelMode.AllApps
                         )
                     }
                 }
 
                 is VpnStatus.Reconnecting -> {
-                    if (isBenignWifiRefresh(previousTransport, nextTransport) &&
+                    if (benign &&
                         coreRunning() &&
                         canReconnectTransportInPlace()
                     ) {
@@ -414,10 +461,13 @@ class OlcboxVpnService : VpnService() {
                         startWatchdog()
                         NtfyLogger.get()?.triggerSendOnReconnect()
                     } else {
+                        // Фаза 4b: та же причина, что и в ветке Connected — пересобираем TUN при
+                        // раздельном туннелировании, иначе захваченные приложения остаются на старом TUN.
                         requestTransportRecovery(
                             reason = "Upstream network changed",
-                            fullRestart = false,
-                            delayMs = recoveryDelay
+                            fullRestart = splitTunnelMode != AndroidSplitTunnelMode.AllApps,
+                            delayMs = recoveryDelay,
+                            bypassCooldown = splitTunnelMode != AndroidSplitTunnelMode.AllApps
                         )
                     }
                 }
@@ -550,7 +600,7 @@ class OlcboxVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        addLog("Service start: action=${intent?.action} startId=$startId flags=$flags")
+        addLog("svc ${intent?.action?.substringAfterLast('.') ?: "?"} id=$startId${if (flags != 0) " f=$flags" else ""}")
         when (intent?.action) {
             OlcboxVpnActions.ACTION_STOP_VPN -> {
                 addLog("Stop VPN requested")
@@ -2294,6 +2344,36 @@ private fun startAutoConnectSearch() {
                 // Wdttmobile.start вернёт "wdtt: already running", сервер не отдаст свежий WG-конфиг
                 // (GETCONF) и старт упадёт. Останавливаем перед запуском (идемпотентно).
                 runCatching { Wdttmobile.stop() }
+                // Расширенная диагностика: зеркалим собственный лог ядра (ошибки VK-кредов, TURN
+                // allocation, квоты 486, ответ GETCONF) в журнал приложения. Без этого единственным
+                // видимым симптомом неудачного старта остаётся таймаут «no WireGuard config» через 45 с.
+                addLog("WDTT core version: ${runCatching { Wdttmobile.version() }.getOrDefault("?")}")
+                runCatching {
+                    val teamsCache = java.io.File(filesDir, "teams_creds.json")
+                    if (teamsCache.exists()) {
+                        val stamp = java.text.SimpleDateFormat("dd.MM HH:mm", java.util.Locale.US)
+                            .format(java.util.Date(teamsCache.lastModified()))
+                        addLog("WDTT: VK Teams cache present (${teamsCache.length()} B, $stamp)")
+                    } else {
+                        addLog("WDTT: VK Teams cache absent (fresh guests will be registered)")
+                    }
+                }
+                wdttVerboseLogs = verboseCoreLogsEnabled()
+                wdttHiddenLogLines = 0
+                runCatching {
+                    Wdttmobile.setLogSink(object : wdttmobile.LogSink {
+                        override fun onLog(line: String) {
+                            // По умолчанию в журнал идут только сигнальные строки ядра (ошибки,
+                            // GETCONF, relay up, конфиг, завершение воркеров); остальное считается
+                            // и показывается одной строкой при остановке. Подробный режим — всё.
+                            if (!wdttVerboseLogs && !isWdttSignalLine(line)) {
+                                wdttHiddenLogLines++
+                                return
+                            }
+                            emitWdttLine(line)
+                        }
+                    })
+                }.onFailure { addLog("WDTT: log sink not attached (${it.message})") }
                 Wdttmobile.start(
                     vk.wdttCoreOptionsJson(
                         listen = coreListen,
@@ -2301,6 +2381,8 @@ private fun startAutoConnectSearch() {
                         // VK Teams credential cache: reconnecting reuses the same guests instead of
                         // registering new ones each connect (VK rate-limits guest signups).
                         teamsCachePath = if (vk.wdttPlus.vkTeams) "$filesDir/teams_creds.json" else "",
+                        // Глобальный DNS из настроек приложения (пусто = DNS локации/умолчание).
+                        dnsOverride = globalDnsOverride(),
                     ),
                     object : WdttConfigSink {
                         override fun onConfig(wgConf: String) {
@@ -2418,7 +2500,34 @@ private fun startAutoConnectSearch() {
             // Best-effort: if the relay does not report ready in time we proceed anyway and retry.
             val wdttSignal = wdttConfigSignal
             if (wdttSignal != null) {
-                val wgConf = withTimeoutOrNull(VKTURN_WDTT_READY_TIMEOUT_MS) { wdttSignal.await() }
+                // Опрос вместо «слепого» await: если ядро умерло раньше (VK-креды отклонены, TURN
+                // allocation не проходит ни у одного воркера), падаем за секунды с реальной причиной,
+                // а не ждём полный 45-секундный таймаут и не показываем потом пустой lastError.
+                var wgConf: String? = null
+                val startedAt = System.currentTimeMillis()
+                var everRunning = false
+                val deadline = startedAt + VKTURN_WDTT_READY_TIMEOUT_MS
+                while (true) {
+                    if (wdttSignal.isCompleted) {
+                        wgConf = wdttSignal.await()
+                        break
+                    }
+                    val running = Wdttmobile.isRunning()
+                    if (running) everRunning = true
+                    // mobile.Start() returns BEFORE the Go goroutine flips the core's running flag
+                    // (running.CompareAndSwap happens at the top of core.Run), so an immediately-seen
+                    // "not running" is not proof of death. Treat it as death only after the core was
+                    // seen running once, or after a short grace window.
+                    if (!running && (everRunning || System.currentTimeMillis() - startedAt > 2_000L)) {
+                        addLog(
+                            "WDTT core exited before WireGuard config (lastError=" +
+                                Wdttmobile.lastError().ifBlank { "<empty>" } + ")"
+                        )
+                        break
+                    }
+                    if (System.currentTimeMillis() >= deadline) break
+                    delay(250)
+                }
                 when {
                     wdttRaw && wgConf?.startsWith("RAWCONF:") == true -> {
                         profile = localSocksProfile("qWDTT Raw", awgLocalPort)
@@ -2436,10 +2545,23 @@ private fun startAutoConnectSearch() {
                     }
                     profile?.rawOutbound?.isNotBlank() == true ->
                         addLog("VK-TURN WDTT: no GETCONF — falling back to the stored WireGuard config")
-                    else -> throw IllegalStateException(
-                        "WDTT: no WireGuard config from server (GETCONF) and none stored" +
-                            Wdttmobile.lastError().takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()
-                    )
+                    else -> {
+                        // Пустой GETCONF при живом кэше WG = сервер не отдал конфиг. Частая причина —
+                        // протухшие гостевые креды VK Teams: ядро берёт их с диска и не может поднять
+                        // TURN. Удаляем кэш, чтобы СЛЕДУЮЩАЯ попытка зарегистрировала новых гостей
+                        // (ровно то, что вручную делает очистка данных приложения).
+                        runCatching {
+                            val teamsCache = java.io.File(filesDir, "teams_creds.json")
+                            if (teamsCache.exists() && teamsCache.delete()) {
+                                addLog("WDTT: dropped stale VK Teams credential cache (fresh guests next attempt)")
+                            }
+                        }.onFailure { addLog("WDTT: failed to drop teams cache: ${it.message}") }
+                        throw IllegalStateException(
+                            "WDTT: no WireGuard config from server (GETCONF) and none stored" +
+                                " (core ${runCatching { Wdttmobile.version() }.getOrDefault("?")})" +
+                                Wdttmobile.lastError().takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()
+                        )
+                    }
                 }
             } else if (awaitVkTurnRelayReady(VKTURN_RELAY_READY_TIMEOUT_MS)) {
                 addLog("VK-TURN relay up (${Freeturn.connectedStreams()} stream(s)); starting WireGuard")
@@ -2844,6 +2966,168 @@ private fun startAutoConnectSearch() {
             line.contains("Receiving keepalive packet") ||
             line.contains("Sending keepalive packet") ||
             line.contains("Routine:")
+
+    /**
+     * Пишет строку ядра WDTT в журнал со сжатием префикса и коалесингом повторов:
+     * `[STREAM #3] текст` → `s3: текст`; одинаковые (без учёта цифр) строки в пределах 30 с
+     * сворачиваются в `↩ ×N`. Расшифровка токенов — ЛОГИ_ФОРМАТ.md.
+     */
+    private fun emitWdttLine(line: String) {
+        noteCoreAuthSignal(line)
+        val compacted = compactWdttLine(line)
+        val now = System.currentTimeMillis()
+        val key = compacted.replace(Regex("\\d+"), "#").take(160)
+        if (key == wdttLastLineKey && now - wdttLastLineAtMs <= WDTT_REPEAT_WINDOW_MS) {
+            wdttRepeatCount += 1
+            wdttLastLineAtMs = now
+            return
+        }
+        flushWdttRepeat()
+        wdttLastLineKey = key
+        wdttLastLineText = compacted
+        wdttRepeatCount = 1
+        wdttLastLineAtMs = now
+        addLog("wdtt: $compacted")
+    }
+
+    /** Досылает накопленный счётчик повторов (если строка повторялась) и сбрасывает состояние. */
+    private fun flushWdttRepeat() {
+        val repeats = wdttRepeatCount
+        if (repeats > 1) {
+            val text = wdttLastLineText?.takeIf { it.isNotBlank() } ?: "строка"
+            addLog("wdtt: ↩ ×$repeats  $text")
+        }
+        wdttLastLineKey = null
+        wdttLastLineText = null
+        wdttRepeatCount = 0
+    }
+
+    /**
+     * Сжимает префикс ядра: `[ТЕГ]`/`[ТЕГ #N]` → короткий токен (`c:`, `s3:` …). Неизвестные теги
+     * остаются как есть (расшифровка известных — в ЛОГИ_ФОРМАТ.md).
+     */
+    private fun compactWdttLine(line: String): String {
+        val match = Regex("^\\[([^\\]]+)\\]").find(line) ?: return line
+        val rawTag = match.groupValues[1].trim()
+        val number = Regex("#\\s*(\\d+)").find(rawTag)?.groupValues?.get(1)
+        val base = rawTag.replace(Regex("#\\s*\\d+"), "").trim().uppercase()
+        val token = when (base) {
+            "КЛИЕНТ" -> "c"
+            "ГРУППА" -> "g"
+            "ВОРКЕР" -> "w"
+            "STREAM" -> "s"
+            "СЕССИЯ" -> "sess"
+            "КАПЧА" -> "cap"
+            "ДИСП" -> "d"
+            "VK" -> "vk"
+            "VKCALLS" -> "vkc"
+            "TURN" -> "t"
+            "SOCKS" -> "sk"
+            "RAW" -> "raw"
+            "RAW-DIAG" -> "rd"
+            "КОНФИГ" -> "cfg"
+            "СТАТИСТИКА" -> "stat"
+            "ПРЯМОЙ" -> "dir"
+            "CHECK" -> "chk"
+            else -> return line
+        }
+        val prefix = if (number != null) "$token$number:" else "$token:"
+        val rest = line.substring(match.range.last + 1).trimStart()
+        return "$prefix $rest"
+    }
+
+    /**
+     * Надзор за авторизацией ядра (Фаза 2). Три подряд отказа авторизации — явная ошибка вместо
+     * бесконечных рестартов (токен `wd critical`). Успешное получение конфига сбрасывает счётчик.
+     * Реальный капча-гейт (`status=BOT`) — заглушка до Фазы 5.
+     *
+     * Матчим РЕАЛЬНЫЙ словарь ядра WDTT (`wdtt/`): отказ — `FATAL_AUTH`, «Ошибка авторизации»,
+     * «Ошибка кредов»; успех — «Конфиг получен»/«RAW-конфиг получен»/«WireGuard-конфиг получен».
+     * Свободный текст (`credentials`, `denied`, любой `timeout`) НЕ матчим: он встречается в штатных
+     * строках и в серверном `DENIED:<reason>`, из-за чего счётчик ложно рос бы на здоровом соединении.
+     */
+    private fun noteCoreAuthSignal(line: String) {
+        // Дешёвый предфильтр по СЫРОЙ строке: без этих маркеров не тратим lowercase и сканы.
+        // Набор ровно соответствует токенам, по которым ниже принимается решение.
+        val looksRelevant = line.contains("FATAL_AUTH") || line.contains("Конфиг") ||
+            line.contains("конфиг") || line.contains("Ошибк") || line.contains("ошибк") ||
+            line.contains("КАПЧА") || line.contains("captcha") || line.contains("BOT")
+        if (!looksRelevant) return
+        val l = line.lowercase()
+        // Успех авторизации/конфига: «Конфиг получен», «RAW-конфиг получен», «WireGuard-конфиг получен».
+        if (l.contains("конфиг получен")) {
+            recoveryPolicy.noteAuthSuccess()
+            return
+        }
+        // Капча-гейт (Фаза 5): только терминальный bot-статус, а не обычное авто-решение (`[КАПЧА] …`).
+        if (l.contains("status=bot") || l.contains("captcha bot challenge")) {
+            handleCoreCaptchaGate(line)
+            return
+        }
+        // Отказ авторизации — реальные токены ядра.
+        val authFail = l.contains("fatal_auth") || l.contains("ошибка авторизации") ||
+            l.contains("ошибка кредов")
+        if (!authFail) return
+        // Считаем только пока соединение НЕ установлено: у живой сессии периодические auth-сбои
+        // не должны переводить её в Error.
+        if (OlcboxVpnState.status.value is VpnStatus.Connected) return
+        if (recoveryPolicy.noteAuthTimeout() && OlcboxVpnState.status.value !is VpnStatus.Error) {
+            addLog("wd critical auth-fail x${recoveryPolicy.authTimeoutCount}")
+            setStatus(VpnStatus.Error("Authentication rejected by the core — check the subscription/password"))
+            updateNotification(ns.notifVpnTunnelError)
+        }
+    }
+
+    /**
+     * Заглушка под капча-гейт ядра (`status=BOT`). Реальная реализация (показ страницы капчи и
+     * повторный запуск после решения) — в Фазе 5, когда ядро WDTT 1.5.1 начнёт отдавать этот статус.
+     */
+    private fun handleCoreCaptchaGate(line: String) {
+        addLog("wd critical captcha gate (placeholder; Phase 5): ${line.take(80)}")
+    }
+
+    /**
+     * Сигнальные строки ядра WDTT, которые попадают в журнал при выключенном «Подробном логе»:
+     * ошибки/отказы/таймауты/квоты и ключевые события (GETCONF/RAWCONF, relay up, конфиг, воркеры,
+     * истечение доступа). Всё остальное (пошаговая телеметрия) скрывается и считается.
+     */
+    private fun isWdttSignalLine(line: String): Boolean {
+        val l = line.lowercase()
+        val keywords = arrayOf(
+            "getconf", "rawconf", "relay up", "wg config", "wg-конфиг", "конфиг",
+            "воркер", "группа", "все воркеры",
+            "ошибк", "error", "fail", "fatal", "denied", "отказ", "не удалось",
+            "timeout", "deadline", "quota", "486", "captcha", "лимит", "истёк", "expired"
+        )
+        return keywords.any { l.contains(it) }
+    }
+
+    /**
+     * Настройка «Подробные логи» (только при включённой «Отправлять логи»): иначе пошаговый лог
+     * ядра не нужен, и мы его не копим.
+     */
+    private suspend fun verboseCoreLogsEnabled(): Boolean {
+        val raw = runCatching {
+            applicationContext.vpnPrefDataStore.data.first()[KEY_ANDROID_APP_BEHAVIOR]
+        }.getOrNull() ?: return false
+        val behavior = runCatching {
+            Json.decodeFromString(AppBehaviorSettings.serializer(), raw)
+        }.getOrNull() ?: return false
+        return behavior.sendLogs && behavior.verboseCoreLogs
+    }
+
+    /**
+     * The AWG journal prints a "transfer: rx=… tx=…" line on every poll (per peer) — with several
+     * peers that is thousands of near-identical lines per hour. Keep the journal to one such line per
+     * [AWG_TRANSFER_LOG_INTERVAL_MS]; every other AWG line (handshake, stalls, errors) passes through.
+     */
+    private fun shouldLogAwgLine(line: String): Boolean {
+        if (!line.contains("transfer")) return true
+        val now = System.currentTimeMillis()
+        if (now - lastAwgTransferLogAtMs < AWG_TRANSFER_LOG_INTERVAL_MS) return false
+        lastAwgTransferLogAtMs = now
+        return true
+    }
 
     private fun buildWdttWgProfile(wgConf: String, listenPort: Int): ProxyProfile {
         var priv = ""
@@ -3287,7 +3571,7 @@ private fun startAutoConnectSearch() {
     }
 
     private fun applySplitTunneling(builder: Builder): Boolean {
-        return when (splitTunnelMode) {
+        val result = when (splitTunnelMode) {
             AndroidSplitTunnelMode.AllApps -> {
                 addDisallowedApp(builder, packageName, "Olcbox")
                 addLog("Split tunneling: all apps use TUN")
@@ -3328,6 +3612,14 @@ private fun startAutoConnectSearch() {
                 true
             }
         }
+        // Наблюдаемость (Фаза 4b): машинный токен с итоговым составом — по журналу видно, какой TUN
+        // пересобран и с каким allow/bypass, что и нужно для сценария «захваченные приложения не
+        // подхватывают сеть».
+        addLog(
+            "wd tun split mode=$splitTunnelMode allow=${splitTunnelProxyApps.size} " +
+                "bypass=${splitTunnelBypassApps.size} applied=$result"
+        )
+        return result
     }
 
     private fun addAllowedApp(builder: Builder, targetPackage: String): Boolean {
@@ -3492,16 +3784,16 @@ private fun startAutoConnectSearch() {
                 if (wasFrozen || stopped || probeBad || keepaliveDue) {
                     lastLogAt = now
                     val note = when {
-                        wasFrozen -> " FROZEN(${sinceTick}ms)"
-                        stopped -> " TRAFFIC-DROPPED"
-                        probeBad -> " PROBE-FAIL"
+                        wasFrozen -> " FRZ(${sinceTick}ms)"
+                        stopped -> " STALL"
+                        probeBad -> " PF"
                         else -> ""
                     }
                     addLog(
-                        "hb: txB=${st?.txBytes ?: -1L}(+$dTx) rxB=${st?.rxBytes ?: -1L}(+$dRx) " +
-                            "core=${coreRunning()} t2s=${tun2socksThread?.isAlive == true} " +
-                            "net=${currentNetwork?.let { getNetName(it) } ?: "none"} mtu=$activeMtu " +
-                            "probeMiss=$healthProbeFails$note"
+                        "hb tx=${st?.txBytes ?: -1L}(+$dTx) rx=${st?.rxBytes ?: -1L}(+$dRx) " +
+                            "c=${coreRunning()} t2=${tun2socksThread?.isAlive == true} " +
+                            "n=${currentNetwork?.let { getNetName(it) } ?: "none"} mtu=$activeMtu " +
+                            "pm=$healthProbeFails$note"
                     )
                 }
                 prevDTx = if (hasPrev) dTx else 0L
@@ -3516,45 +3808,46 @@ private fun startAutoConnectSearch() {
         val mode = connectionMode
         startSpeedUpdater()
         startHeartbeat()
-        val watchdogInterval = if (activeEnergySaver) {
-            AppBehaviorSettings.ENERGY_SAVER_WATCHDOG_INTERVAL_MS
-        } else {
-            WATCHDOG_INTERVAL_MS
-        }
+        // Интервал — из политики: 5 с по умолчанию (было 15 с), 60 с в энергосбережении. Быстрый
+        // цикл ловит «мёртвое ядро» и столл за ~10 с (2 сэмпла), а не за ~30 с.
+        val watchdogInterval = recoveryPolicy.watchdogIntervalMs(activeEnergySaver)
         watchdogJob = scope.launch {
+            var lastProbeAtMs = 0L
             while (isActive && OlcboxVpnState.status.value is VpnStatus.Connected) {
                 delay(watchdogInterval)
 
                 when {
                     !coreRunning() -> {
-                        addLog("Watchdog: transport core stopped")
-                        requestTransportRecovery("olcRTC stopped", fullRestart = false)
+                        requestTransportRecovery("wd core down", fullRestart = false)
                         return@launch
                     }
 
                     mode == AndroidConnectionMode.Tun && tun2socksThread?.isAlive != true -> {
-                        addLog("Watchdog: tun2socks stopped")
-                        requestTransportRecovery("tun2socks stopped", fullRestart = true)
+                        requestTransportRecovery(
+                            "wd core t2-down",
+                            fullRestart = true,
+                            bypassCooldown = true
+                        )
                         return@launch
                     }
 
                     mode.isTunless && !isLocalSocksPortOpen(socksListenPort) -> {
-                        addLog("Watchdog: SOCKS port is not accepting connections")
-                        requestTransportRecovery("SOCKS port unavailable", fullRestart = true)
+                        requestTransportRecovery(
+                            "wd core socks-down",
+                            fullRestart = true,
+                            bypassCooldown = true
+                        )
                         return@launch
                     }
                 }
 
                 val upstream = findActiveUpstreamNetwork()
                 if (upstream == null) {
-                    addLog("Watchdog: no upstream network")
-                    requestTransportRecovery("No upstream network", fullRestart = false)
+                    requestTransportRecovery("wd net none (watchdog)", fullRestart = false)
                     return@launch
                 }
 
                 if (currentNetwork != upstream) {
-                    val previousTransport = currentNetworkTransport
-                    val nextTransport = upstream.transportOrNull()
                     updateUnderlyingNetwork(upstream)
                     // Proxy (SOCKS) mode has no TUN, so the cores reach the internet only through the
                     // process→network binding. Re-pin it to the refreshed upstream; otherwise a benign
@@ -3562,41 +3855,63 @@ private fun startAutoConnectSearch() {
                     if (connectionMode.isTunless && coreRunning()) {
                         bindProcessToNetwork(upstream)
                     }
-                    if (isBenignWifiRefresh(previousTransport, nextTransport)) {
-                        addLog("Watchdog: refreshed Wi-Fi upstream")
+                    // Единый источник правды о смене сети — политика (тот же fingerprint, что в колбэке),
+                    // иначе путь watchdog оставлял бы в политике устаревший отпечаток.
+                    val transition = recoveryPolicy.observeNetwork(fingerprintOf(upstream))
+                    if (transition.kind == NetworkChangeKind.Same) {
+                        addLog("wd net same (watchdog refresh)")
                         continue
                     }
-                    addLog("Watchdog: upstream changed to ${getNetName(upstream)}")
-                    requestTransportRecovery("Upstream network changed", fullRestart = false)
+                    if (transition.resetFailures) {
+                        healthProbeFails = 0
+                        watchdogStalledSamples = 0
+                        watchdogTunStats = null
+                    }
+                    addLog("wd net changed -> ${getNetName(upstream)} (watchdog)")
+                    val rebuildForSplit = splitTunnelMode != AndroidSplitTunnelMode.AllApps
+                    requestTransportRecovery(
+                        "wd net changed (watchdog)",
+                        fullRestart = rebuildForSplit,
+                        bypassCooldown = rebuildForSplit
+                    )
                     return@launch
                 }
 
                 // 1.5.4: реальный data-plane probe через туннель (local SOCKS -> core -> exit).
-                // Ловит частичный чёрный ход (MTU/DNS), который счётчики не видят.
-                val probeOk = runCatching { probeProxyExitIp(socksConnectHost()) }
-                    .getOrNull() is ProxySelfCheckResult.Success
-                if (probeOk) {
-                    healthProbeFails = 0
-                } else {
-                    healthProbeFails++
-                    addLog("Watchdog: health probe failed ($healthProbeFails)")
-                    // Slow transports (Telemost VP8 through the SFU) routinely take several seconds per
-                    // CONNECT, so the 8s exit-IP probe can miss while the tunnel still carries traffic.
-                    // Allow more misses for them, and never tear the transport down on probe misses alone
-                    // while traffic is flowing — the TUN-stall check just below still recovers a genuinely
-                    // dead tunnel.
-                    val probeFailLimit = if (connectedEngine == EngineType.Telemost) {
-                        WATCHDOG_HEALTH_PROBE_FAIL_LIMIT * 2
+                // Ловит частичный чёрный ход (MTU/DNS), который счётчики не видят. Проба дорогая
+                // (реальный сетевой запрос через выход), поэтому идёт НЕ каждый тик, а не чаще раза в
+                // WATCHDOG_PROBE_INTERVAL_MS: при 5 с тике это ~15 с (как раньше), при энергосбережении
+                // (60 с) — каждый тик. Дешёвые проверки выше/ниже — на каждом тике.
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastProbeAtMs >= WATCHDOG_PROBE_INTERVAL_MS) {
+                    lastProbeAtMs = nowMs
+                    val probeOk = runCatching { probeProxyExitIp(socksConnectHost()) }
+                        .getOrNull() is ProxySelfCheckResult.Success
+                    if (probeOk) {
+                        healthProbeFails = 0
                     } else {
-                        WATCHDOG_HEALTH_PROBE_FAIL_LIMIT
-                    }
-                    if (healthProbeFails >= probeFailLimit) {
-                        if (connectedEngine == EngineType.Telemost && !isTunTrafficStalled()) {
-                            addLog("Watchdog: Telemost probe missed ($healthProbeFails) but tunnel traffic flows — keeping it")
-                            healthProbeFails = 0
+                        healthProbeFails++
+                        // Только первый промах: раньше строка писалась каждый тик, пока проба не
+                        // проходила, и давала тысячи записей в журнал/ntfy. Эскалация ниже логируется сама.
+                        if (healthProbeFails == 1) addLog("wd pf")
+                        // Slow transports (Telemost VP8 through the SFU) routinely take several seconds per
+                        // CONNECT, so the 8s exit-IP probe can miss while the tunnel still carries traffic.
+                        // Allow more misses for them, and never tear the transport down on probe misses alone
+                        // while traffic is flowing — the TUN-stall check just below still recovers a genuinely
+                        // dead tunnel.
+                        val probeFailLimit = if (connectedEngine == EngineType.Telemost) {
+                            WATCHDOG_HEALTH_PROBE_FAIL_LIMIT * 2
                         } else {
-                            requestTransportRecovery("Tunnel health probe failed", fullRestart = true)
-                            return@launch
+                            WATCHDOG_HEALTH_PROBE_FAIL_LIMIT
+                        }
+                        if (healthProbeFails >= probeFailLimit) {
+                            if (connectedEngine == EngineType.Telemost && !isTunTrafficStalled()) {
+                                addLog("Watchdog: Telemost probe missed ($healthProbeFails) but tunnel traffic flows — keeping it")
+                                healthProbeFails = 0
+                            } else {
+                                requestTransportRecovery("wd pf=$healthProbeFails", fullRestart = true)
+                                return@launch
+                            }
                         }
                     }
                 }
@@ -3604,9 +3919,10 @@ private fun startAutoConnectSearch() {
                 if (mode == AndroidConnectionMode.Tun && isTunTrafficStalled()) {
                     // A soft transport restart keeps the EXISTING TUN, so a broken TUN (stale fake-DNS
                     // mapping, dead tun2socks fd, split-tunneling route) would stay broken forever:
-                    // "connected, logs fine, no internet". Rebuild the whole TUN here.
-                    addLog("Watchdog: TUN traffic has no upstream response")
-                    requestTransportRecovery("TUN traffic stalled", fullRestart = true)
+                    // "connected, logs fine, no internet". Rebuild the whole TUN here — со сбросом
+                    // кулдауна (bypassCooldown), иначе понижение до transport-only оставило бы сломанный
+                    // TUN и зациклило бы обнаружение.
+                    requestTransportRecovery("wd stale", fullRestart = true, bypassCooldown = true)
                     return@launch
                 }
             }
@@ -3628,9 +3944,8 @@ private fun startAutoConnectSearch() {
         val core = coreRunning()
         val socksOpen = runCatching { isLocalSocksPortOpen(socksListenPort) }.getOrDefault(false)
         addLog(
-            "State[$reason]: status=${status.label()} gen=$generation " +
-                "startup=$startup cleanup=$cleanup tun=$tun tun2socks=$tun2socks core=$core " +
-                "socksPort=$socksListenPort socksOpen=$socksOpen mode=$connectionMode"
+            "st[$reason] ${status.label()} g=$generation su=$startup cl=$cleanup tun=$tun " +
+                "t2=$tun2socks c=$core sp=$socksListenPort so=$socksOpen m=$connectionMode"
         )
     }
 
@@ -3681,6 +3996,7 @@ private fun startAutoConnectSearch() {
             runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
             isCallbackRegistered = false
         }
+        recoveryPolicy.forgetNetwork()
         stopAuthenticatedSocksProxy()
         updateUnderlyingNetwork(null)
         unbindProcessFromNetwork()
@@ -3788,6 +4104,14 @@ private fun startAutoConnectSearch() {
         OlcboxVpnState.setVkCaptchaUrl(null)
         cancelVkCaptchaNotification()
         runCatching { Wdttmobile.stop() }
+        // Detach the diagnostic log sink: the core is gone, and other Go cores sharing this process
+        // log via the same std logger — keep their lines out of the journal now that WDTT is stopped.
+        runCatching { Wdttmobile.setLogSink(null) }
+        flushWdttRepeat()
+        if (wdttHiddenLogLines > 0) {
+            addLog("wdtt: подробный лог выключен — скрыто $wdttHiddenLogLines строк ядра (включите «Подробные логи»)")
+            wdttHiddenLogLines = 0
+        }
         runCatching { masterDnsClient?.stop() }
         masterDnsClient = null
         masterDnsProxyActive = false
@@ -3865,8 +4189,8 @@ private fun startAutoConnectSearch() {
                 // реконнектах и нескольких пирах даёт тысячи строк и ничего не добавляет к
                 // диагностике — не засоряем in-app журнал и ntfy (в logcat строка остаётся). См.
                 // isAwgJournalNoise; сигнальные строки (handshake, transfer, stalls) проходят.
-                if (!isAwgJournalNoise(trimmed)) {
-                    addLog("awg: $trimmed")
+                if (!isAwgJournalNoise(trimmed) && shouldLogAwgLine(trimmed)) {
+                    addLog("awg $trimmed")
                 }
                 Log.v("awg", trimmed)
                 onAwgLogLine(trimmed)
@@ -4638,11 +4962,40 @@ private fun startAutoConnectSearch() {
         }.getOrNull()
     }
 
+    /**
+     * DNS для WDTT из настроек приложения (глобально, для всех VK/WDTT-локаций). Пусто — используем
+     * DNS локации. Некорректное значение игнорируется (чтобы не сломать подъём туннеля) с записью в журнал.
+     */
+    private suspend fun globalDnsOverride(): String {
+        val raw = runCatching {
+            applicationContext.vpnPrefDataStore.data.first()[KEY_ANDROID_APP_BEHAVIOR]
+        }.getOrNull() ?: return ""
+        val value = runCatching {
+            Json.decodeFromString(AppBehaviorSettings.serializer(), raw).customDns.trim()
+        }.getOrDefault("")
+        if (value.isEmpty()) return ""
+        val arg = if (org.olcbox.app.data.model.DnsPresets.validateArg(value)) {
+            value
+        } else {
+            org.olcbox.app.data.model.DnsPresets.normalizeCustomInput(
+                value,
+                doh = value.startsWith("https://", ignoreCase = true)
+            ).orEmpty()
+        }
+        if (arg.isBlank()) {
+            addLog("DNS: invalid global value '$value' ignored — using the location DNS")
+            return ""
+        }
+        addLog("DNS: global $arg (applied to WDTT locations)")
+        return arg
+    }
+
     private fun requestTransportRecovery(
         reason: String,
         fullRestart: Boolean,
         delayMs: Long = 0L,
-        setReconnectingImmediately: Boolean = true
+        setReconnectingImmediately: Boolean = true,
+        bypassCooldown: Boolean = false
     ) {
         val status = OlcboxVpnState.status.value
         if (status !is VpnStatus.Connected && status !is VpnStatus.Reconnecting) return
@@ -4654,6 +5007,21 @@ private fun startAutoConnectSearch() {
         ) {
             return
         }
+
+        // Анти-шторм: полный рестарт туннеля не чаще кулдауна [NetworkRecoveryPolicy]. Внутри окна
+        // понижаем до переподключения транспорта, чтобы нестабильная сеть не вызывала лавину
+        // пересозданий TUN/ядра. Причины, которым пересборка TUN обязательна, обходят кулдаун
+        // (bypassCooldown) — иначе transport-only реконнект оставил бы сломанный TUN и зациклил бы
+        // обнаружение.
+        val restartPlan = recoveryPolicy.planFullRestart(
+            fullRestart,
+            System.currentTimeMillis(),
+            bypassCooldown
+        )
+        if (restartPlan.deferred) {
+            addLog("wd net full-restart deferred (cooldown) — transport reconnect only")
+        }
+        val effectiveFullRestart = restartPlan.fullRestart
 
         recoveryJob?.cancel()
         if (setReconnectingImmediately && status is VpnStatus.Connected) {
@@ -4675,9 +5043,9 @@ private fun startAutoConnectSearch() {
                 updateNotification(ns.notifReconnecting)
             }
 
-            addLog("$reason; reconnecting transport")
+            addLog("$reason; rc")
             recoveryJob = null
-            startTunnel(isMigration = true, forceFullRestart = fullRestart)
+            startTunnel(isMigration = true, forceFullRestart = effectiveFullRestart)
         }
     }
 
@@ -4720,15 +5088,13 @@ private fun startAutoConnectSearch() {
         }
     }
 
-    private fun nextReconnectRetryDelay(baseDelayMs: Long): Long {
-        val multiplier = 1L shl reconnectAttempt.coerceAtMost(MAX_RECONNECT_BACKOFF_POWER)
-        reconnectAttempt++
-        return (baseDelayMs * multiplier).coerceAtMost(RECONNECT_RETRY_MAX_DELAY_MS)
-    }
+    private fun nextReconnectRetryDelay(baseDelayMs: Long): Long =
+        recoveryPolicy.nextRetryDelay(baseDelayMs)
 
     private fun resetRecoveryState() {
         recoveryRequestedForGeneration = 0L
-        reconnectAttempt = 0
+        recoveryPolicy.resetFailures()
+        recoveryPolicy.noteAuthSuccess()
         recoveryJob?.cancel()
         recoveryJob = null
     }
@@ -4774,6 +5140,7 @@ private fun startAutoConnectSearch() {
             val request = NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
                 .build()
             connectivityManager.registerNetworkCallback(request, networkCallback)
             isCallbackRegistered = true
@@ -4783,9 +5150,12 @@ private fun startAutoConnectSearch() {
         }
     }
 
-    private fun findActiveUpstreamNetwork(): Network? {
+    private fun findActiveUpstreamNetwork(exclude: Network? = null): Network? {
         val active = connectivityManager.activeNetwork
         val candidates = connectivityManager.allNetworks.mapNotNull { network ->
+            // Потерянную сеть исключаем: система ещё может отдавать её активной в течение grace,
+            // и тогда fallback выбрал бы «умирающую» сеть (идея HydraVPN).
+            if (network == exclude) return@mapNotNull null
             val caps = connectivityManager.getNetworkCapabilities(network) ?: return@mapNotNull null
             if (!caps.isUsableUpstream()) return@mapNotNull null
             network to UpstreamCandidate(
@@ -4821,7 +5191,6 @@ private fun startAutoConnectSearch() {
             addLog("Upstream: ${network?.let { getNetName(it) } ?: "none"}")
         }
         currentNetwork = network
-        currentNetworkTransport = network?.transportOrNull()
         if (connectionMode == AndroidConnectionMode.Tun || vpnInterface != null) {
             setUnderlyingNetworks(if (network != null) arrayOf(network) else null)
         }
@@ -4837,18 +5206,20 @@ private fun startAutoConnectSearch() {
         }
     }
 
-    private fun Network.transportOrNull(): UpstreamTransport? {
-        val caps = connectivityManager.getNetworkCapabilities(this) ?: return null
-        if (!caps.isUsableUpstream()) return null
-        return caps.upstreamTransport()
-    }
-
-    private fun isBenignWifiRefresh(
-        previousTransport: UpstreamTransport?,
-        nextTransport: UpstreamTransport?
-    ): Boolean {
-        return previousTransport == UpstreamTransport.Wifi &&
-            nextTransport == UpstreamTransport.Wifi
+    /**
+     * Отпечаток аплинка для [NetworkRecoveryPolicy]. Wi-Fi схлопываем в один отпечаток: смена handle
+     * одной и той же Wi-Fi-сети (система переиздаёт объект `Network`) — штатное явление, и раньше
+     * она распознавалась как benign. Остальные транспорты различаем по объекту, чтобы хендовер
+     * LTE→5G не считался «той же» сетью и не пропускал реконнект.
+     */
+    private fun fingerprintOf(network: Network?): NetworkFingerprint? {
+        if (network == null) return null
+        val caps = connectivityManager.getNetworkCapabilities(network) ?: return null
+        val index = when (caps.upstreamTransport()) {
+            UpstreamTransport.Wifi -> 0
+            else -> System.identityHashCode(network)
+        }
+        return NetworkFingerprint(name = getNetName(caps), index = index)
     }
 
     private fun bindProcessToNetwork(network: Network?, successLog: String? = null) {
@@ -5323,7 +5694,11 @@ private fun startAutoConnectSearch() {
     private const val NETWORK_VALIDATION_GRACE_MS = 12_000L
     // AmneziaWG is UDP: a carrier NAT rebind / throttling box can abort the socket with no network
     // callback. Re-create the device at most this often when the awg journal shows a dead socket.
-    private const val AWG_RECREATE_COOLDOWN_MS = 60_000L
+        private const val AWG_RECREATE_COOLDOWN_MS = 60_000L
+        /** AWG "transfer: …" lines at most once per 5 min in the journal (they arrive every poll). */
+        private const val AWG_TRANSFER_LOG_INTERVAL_MS = 300_000L
+        /** Окно коалесинга одинаковых строк ядра WDTT (повтор → `↩ ×N`). */
+        private const val WDTT_REPEAT_WINDOW_MS = 30_000L
     // Сколько подряд неудачных handshake ждать, прежде чем пересоздавать device. Ядро само повторяет
     // handshake с backoff (5с → …): 8 провалов ≈ 40с терпеливого ожидания. AmneziaVPN (эталон, с
     // которым сравнивают поведение) device вообще не пересоздаёт; чересчур ранний пересоздат рвал
@@ -5331,21 +5706,25 @@ private fun startAutoConnectSearch() {
     private const val AWG_HANDSHAKE_FAILURE_LIMIT = 8
     // Abort сокета (carrier NAT rebind) — сигнал сильнее: 2 подряд достаточно, но не с первого.
     private const val AWG_SOCKET_ABORT_LIMIT = 2
-        private const val WATCHDOG_INTERVAL_MS = 15_000L
         private const val SPEED_INTERVAL_MS = 2_000L
         // Energy-saver: a much slower speed/rooms notification refresh (vs. SPEED_INTERVAL_MS). Network
         // switches are event-driven (the NetworkCallback), so the watchdog is only a backstop for a
         // silently-dead core / stalled traffic — safe to poll far less often when saving power.
         private const val ENERGY_SAVER_SPEED_INTERVAL_MS = 6_000L
         private const val WATCHDOG_STALLED_TX_PACKET_DELTA = 8L
-        private const val WATCHDOG_STALLED_SAMPLE_LIMIT = 3
+        // «Залипание» ловим за ~10 с: 2 подряд сэмпла столла TUN (watchdog политики = 5 с).
+        private const val WATCHDOG_STALLED_SAMPLE_LIMIT = 2
+        /** Дорогую data-plane пробу (реальный запрос через выход) гоняем не чаще раза в этот интервал. */
+        private const val WATCHDOG_PROBE_INTERVAL_MS = 15_000L
         // 1.5.4 diagnostics.
         private const val HEARTBEAT_INTERVAL_MS = 10_000L
         // Редкий «я жив» в журнал. 5 минут давали слишком много строк в ntfy; 30 минут достаточно,
         // чтобы доказать живость процесса, и не заливает канал.
         private const val HEARTBEAT_KEEPALIVE_MS = 1_800_000L
         private const val WATCHDOG_STALLED_TX_BYTE_DELTA = 8_192L
-        private const val WATCHDOG_HEALTH_PROBE_FAIL_LIMIT = 3
+        // Порог залипания: 2 подряд неудачные data-plane пробы (≈10 с при watchdog политики = 5 с)
+        // → полный restart туннеля. Раньше было 3 (≈45 с) — по решению владельца сбрасываем раньше.
+        private const val WATCHDOG_HEALTH_PROBE_FAIL_LIMIT = 2
         private const val RTC_RECOVERY_GRACE_MS = 2_500L
         private const val RTC_FAILURE_WINDOW_MS = 6_000L
         private const val RTC_FAILED_RECOVERY_THRESHOLD = 1
@@ -5353,8 +5732,6 @@ private fun startAutoConnectSearch() {
         private const val RTC_IO_ERROR_RECOVERY_THRESHOLD = 3
         private const val RECONNECT_RETRY_BASE_DELAY_MS = 4_000L
         private const val NETWORK_RETRY_BASE_DELAY_MS = 8_000L
-        private const val RECONNECT_RETRY_MAX_DELAY_MS = 30_000L
-        private const val MAX_RECONNECT_BACKOFF_POWER = 3
         private const val SOCKS_RELEASE_TIMEOUT_MS = 2_500L
         private const val SOCKS_RELEASE_QUICK_TIMEOUT_MS = 500L
         private const val SOCKS_RELEASE_POLL_MS = 100L

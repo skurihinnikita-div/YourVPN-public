@@ -30,6 +30,8 @@ Thumbs.db
 /logs-ntfy*
 # local JDK shims (fake version probes)
 /java_env/
+# local JDK shims (fake version probes)
+/java_env/
 # --- Internal notes, plans, reviews, changelog and local dev scripts: keep the public repo clean ---
 /AGENTS.md
 /CHANGELOG.md
@@ -52,3 +54,6 @@ Thumbs.db
 /olcvpn-client-main/yourvpn/build-output.txt
 /olcvpn-client-main/yourvpn/build-windows.bat
 /olcvpn-client-main/yourvpn/rebuild-windows.bat
+
+# --- Manual transfer bundle: secrets and local data, never commit ---
+/transfer/

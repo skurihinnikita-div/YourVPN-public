@@ -1056,6 +1056,10 @@ internal class DesktopEngineController(
                 vk.wdttCoreOptionsJson(
                     listen = coreListen,
                     deviceId = deviceId,
+                    // Единый DNS из настроек приложения — как на Android (пусто = DNS локации).
+                    dnsOverride = org.olcbox.app.data.model.DnsPresets.effectiveArg(
+                        JvmVpnSettings.loadAppBehavior().customDns
+                    ),
                 )
             )
         } else {

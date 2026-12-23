@@ -119,6 +119,21 @@ interface Strings {
     val autoConnectSearching: String
     val autoConnectNoServers: String
     val autoConnectFailed: String
+    /** Неоновый главный экран: подсказка под отключённой кнопкой. */
+    val neonTapToConnect: String
+    /** Неоновый главный экран: подзаголовок во время подключения. */
+    val neonConnectingSubtitle: String
+    /** Неоновый главный экран: заголовок во время отключения. */
+    val neonDisconnecting: String
+    /** Неоновый главный экран: подзаголовок во время отключения. */
+    val neonDisconnectingSubtitle: String
+    /** Неоновый главный экран: карточка подписки, когда подписка ещё не добавлена. */
+    val neonOpenCabinet: String
+    /** Секция DNS в настройках: заголовок, свои DNS/DoH и кнопка проверки. */
+    val dnsTitle: String
+    val dnsCustomPlain: String
+    val dnsCustomDoh: String
+    val dnsCheck: String
     fun autoConnectConnected(name: String): String
     val menuDeleteUnreachable: String
     val menuDeleteDuplicates: String
@@ -190,6 +205,9 @@ interface Strings {
     val logs: String
     val logsSubtitle: String
     val sendLogsTitle: String
+    /** Подробный журнал ядра (WDTT): показывается при включённой «Отправлять логи». */
+    val verboseLogsTitle: String
+    val verboseLogsSubtitle: String
     val sendLogsSubtitle: String
     val shareAppTitle: String
     val shareAppSubtitle: String
@@ -867,6 +885,15 @@ object RuStrings : Strings {
     override val autoConnectSearching = "Поиск быстрейшего сервера…"
     override val autoConnectNoServers = "Нет готовых серверов"
     override val autoConnectFailed = "Не удалось подключиться ни к одному серверу"
+    override val neonTapToConnect = "Нажмите, чтобы подключиться"
+    override val neonConnectingSubtitle = "Устанавливаем защищённое соединение"
+    override val neonDisconnecting = "Отключение…"
+    override val neonDisconnectingSubtitle = "Завершаем соединение"
+    override val neonOpenCabinet = "Войти в личный кабинет"
+    override val dnsTitle = "DNS"
+    override val dnsCustomPlain = "Свой DNS (IP)"
+    override val dnsCustomDoh = "Свой DoH (URL)"
+    override val dnsCheck = "Проверить DNS"
     override fun autoConnectConnected(name: String) = "Подключено: $name"
     override val menuDeleteUnreachable = "Удалить недоступные"
     override val menuDeleteDuplicates = "Удалить дубликаты"
@@ -937,6 +964,8 @@ object RuStrings : Strings {
     override val logs = "Журнал"
     override val logsSubtitle = "Диагностика и экспорт"
     override val sendLogsTitle = "Отправлять логи"
+    override val verboseLogsTitle = "Подробные логи"
+    override val verboseLogsSubtitle = "Писать в журнал каждый шаг ядра WDTT/VK-TURN. Включайте для диагностики — журнал станет заметно больше."
     override val sendLogsSubtitle = "Автоматически отправлять логи; выключено — логи остаются только локально"
     override val shareAppTitle = "Поделиться приложением"
     override val shareAppSubtitle = "Скопировать ссылку на сайт и отправить"
@@ -1560,6 +1589,15 @@ object EnStrings : Strings {
     override val autoConnectSearching = "Finding the fastest server…"
     override val autoConnectNoServers = "No ready servers"
     override val autoConnectFailed = "Couldn't connect to any server"
+    override val neonTapToConnect = "Tap to connect"
+    override val neonConnectingSubtitle = "Establishing a secure connection"
+    override val neonDisconnecting = "Disconnecting…"
+    override val neonDisconnectingSubtitle = "Closing the connection"
+    override val neonOpenCabinet = "Sign in to your account"
+    override val dnsTitle = "DNS"
+    override val dnsCustomPlain = "Custom DNS (IP)"
+    override val dnsCustomDoh = "Custom DoH (URL)"
+    override val dnsCheck = "Check DNS"
     override fun autoConnectConnected(name: String) = "Connected: $name"
     override val menuDeleteUnreachable = "Delete unreachable"
     override val menuDeleteDuplicates = "Delete duplicates"
@@ -1630,6 +1668,8 @@ object EnStrings : Strings {
     override val logs = "Logs"
     override val logsSubtitle = "Diagnostics and export"
     override val sendLogsTitle = "Send logs"
+    override val verboseLogsTitle = "Detailed logs"
+    override val verboseLogsSubtitle = "Write every WDTT/VK-TURN core step to the journal. Enable for diagnostics вЂ” the journal becomes much larger."
     override val sendLogsSubtitle = "Automatically send logs; when off, logs stay local only"
     override val shareAppTitle = "Share the app"
     override val shareAppSubtitle = "Copy the site link and share it"
@@ -2253,6 +2293,15 @@ object FaStrings : Strings {
     override val autoConnectSearching = "در حال یافتن سریع‌ترین سرور…"
     override val autoConnectNoServers = "سروری آماده نیست"
     override val autoConnectFailed = "اتصال به هیچ سروری ممکن نشد"
+    override val neonTapToConnect = "برای اتصال ضربه بزنید"
+    override val neonConnectingSubtitle = "در حال برقراری اتصال امن"
+    override val neonDisconnecting = "در حال قطع اتصال…"
+    override val neonDisconnectingSubtitle = "در حال بستن اتصال"
+    override val neonOpenCabinet = "ورود به حساب کاربری"
+    override val dnsTitle = "DNS"
+    override val dnsCustomPlain = "DNS دلخواه (IP)"
+    override val dnsCustomDoh = "DoH دلخواه (URL)"
+    override val dnsCheck = "بررسی DNS"
     override fun autoConnectConnected(name: String) = "متصل شد: $name"
     override val menuDeleteUnreachable = "حذف موارد در دسترس‌نبودن"
     override val menuDeleteDuplicates = "حذف موارد تکراری"
@@ -2323,6 +2372,8 @@ object FaStrings : Strings {
     override val logs = "گزارش‌ها"
     override val logsSubtitle = "عیب‌یابی و برون‌بری"
     override val sendLogsTitle = "ارسال گزارش‌ها"
+    override val verboseLogsTitle = "گزارش‌های دقیق"
+    override val verboseLogsSubtitle = "نوشتن هر مرحله هسته WDTT/VK-TURN در گزارش. برای عیب‌یابی فعال کنید — گزارش بسیار بزرگ‌تر می‌شود."
     override val sendLogsSubtitle = "ارسال خودکار گزارش‌ها؛ در صورت خاموش بودن، گزارش‌ها فقط به‌صورت محلی می‌مانند"
     override val shareAppTitle = "اشتراک‌گذاری برنامه"
     override val shareAppSubtitle = "پیوند سایت را کپی و ارسال کنید"
@@ -2946,6 +2997,15 @@ object ZhStrings : Strings {
     override val autoConnectSearching = "正在查找最快的服务器…"
     override val autoConnectNoServers = "没有可用的服务器"
     override val autoConnectFailed = "无法连接到任何服务器"
+    override val neonTapToConnect = "点击连接"
+    override val neonConnectingSubtitle = "正在建立安全连接"
+    override val neonDisconnecting = "正在断开连接…"
+    override val neonDisconnectingSubtitle = "正在关闭连接"
+    override val neonOpenCabinet = "登录个人中心"
+    override val dnsTitle = "DNS"
+    override val dnsCustomPlain = "自定义 DNS（IP）"
+    override val dnsCustomDoh = "自定义 DoH（URL）"
+    override val dnsCheck = "检测 DNS"
     override fun autoConnectConnected(name: String) = "已连接：$name"
     override val menuDeleteUnreachable = "删除不可达节点"
     override val menuDeleteDuplicates = "删除重复项"
@@ -3016,6 +3076,8 @@ object ZhStrings : Strings {
     override val logs = "日志"
     override val logsSubtitle = "诊断与导出"
     override val sendLogsTitle = "发送日志"
+    override val verboseLogsTitle = "详细日志"
+    override val verboseLogsSubtitle = "将 WDTT/VK-TURN 内核的每一步写入日志。用于诊断时开启，日志会明显变大。"
     override val sendLogsSubtitle = "自动发送日志；关闭时日志仅保留在本地"
     override val shareAppTitle = "分享应用"
     override val shareAppSubtitle = "复制网站链接并分享"
